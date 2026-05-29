@@ -18,11 +18,6 @@
 // Target Following Logic for ArduPilot Vehicles
 //==============================================================================
 
-
-//==============================================================================
-// Includes
-//==============================================================================
-
 #include "AP_Follow_config.h"
 
 #if AP_FOLLOW_ENABLED
@@ -40,27 +35,25 @@
 
 extern const AP_HAL::HAL& hal;
 
-
 //==============================================================================
 // Constants and Definitions
 //==============================================================================
 
-#define AP_FOLLOW_TIMEOUT          3     // position estimate timeout in seconds
-#define AP_FOLLOW_SYSID_TIMEOUT_MS 10000 // forget sysid we are following if we have not heard from them in 10 seconds
+#define AP_FOLLOW_TIMEOUT          3
+#define AP_FOLLOW_SYSID_TIMEOUT_MS 10000
 
-#define AP_FOLLOW_OFFSET_TYPE_NED       0   // offsets are in north-east-down frame
-#define AP_FOLLOW_OFFSET_TYPE_RELATIVE  1   // offsets are relative to lead vehicle's heading
+#define AP_FOLLOW_OFFSET_TYPE_NED       0
+#define AP_FOLLOW_OFFSET_TYPE_RELATIVE  1
 
-#define AP_FOLLOW_POS_P_DEFAULT 0.1f    // position error gain default
+#define AP_FOLLOW_POS_P_DEFAULT 0.1f
 
 #if APM_BUILD_TYPE(APM_BUILD_ArduPlane)
  #define AP_FOLLOW_ALT_TYPE_DEFAULT static_cast<float>(Location::AltFrame::ABSOLUTE)
- #define AP_FOLLOW_DIST_MAX_DEFAULT 0    // zero = ignored
+ #define AP_FOLLOW_DIST_MAX_DEFAULT 0
 #else
  #define AP_FOLLOW_ALT_TYPE_DEFAULT static_cast<float>(Location::AltFrame::ABOVE_HOME)
  #define AP_FOLLOW_DIST_MAX_DEFAULT 100
 #endif
-
 
 //==============================================================================
 // Constructor
@@ -68,253 +61,396 @@ extern const AP_HAL::HAL& hal;
 
 AP_Follow *AP_Follow::_singleton;
 
-// table of user settable parameters
 const AP_Param::GroupInfo AP_Follow::var_info[] = {
 
-    // @Param: _ENABLE
-    // @DisplayName: Follow enable/disable
-    // @Description: Enabled/disable following a target
-    // @Values: 0:Disabled,1:Enabled
-    // @User: Standard
     AP_GROUPINFO_FLAGS("_ENABLE", 1, AP_Follow, _enabled, 0, AP_PARAM_FLAG_ENABLE),
-
-    // 2 is reserved for TYPE parameter
-
-    // @Param: _SYSID
-    // @DisplayName: Follow target's mavlink system id
-    // @Description: Follow target's mavlink system id
-    // @Range: 0 255
-    // @User: Standard
     AP_GROUPINFO("_SYSID", 3, AP_Follow, _sysid, 0),
-
-    // 4 is reserved for MARGIN parameter
-
-    // @Param: _DIST_MAX
-    // @DisplayName: Follow distance maximum
-    // @Description: Follow distance maximum. If exceeded, the follow estimate will be considered invalid. If zero there is no maximum.
-    // @Units: m
-    // @Range: 0 1000
-    // @User: Standard
     AP_GROUPINFO("_DIST_MAX", 5, AP_Follow, _dist_max_m, AP_FOLLOW_DIST_MAX_DEFAULT),
-
-    // @Param: _OFS_TYPE
-    // @DisplayName: Follow offset type
-    // @Description: Follow offset type
-    // @Values: 0:North-East-Down, 1:Relative to lead vehicle heading
-    // @User: Standard
     AP_GROUPINFO("_OFS_TYPE", 6, AP_Follow, _offset_type, AP_FOLLOW_OFFSET_TYPE_NED),
-
-    // @Param: _OFS_X
-    // @DisplayName: Follow offsets in meters north/forward
-    // @Description: Follow offsets in meters north/forward. If positive, this vehicle fly ahead or north of lead vehicle.  Depends on FOLL_OFS_TYPE
-    // @Range: -100 100
-    // @Units: m
-    // @Increment: 1
-    // @User: Standard
-
-    // @Param: _OFS_Y
-    // @DisplayName: Follow offsets in meters east/right
-    // @Description: Follow offsets in meters east/right. If positive, this vehicle will fly to the right or east of lead vehicle.  Depends on FOLL_OFS_TYPE
-    // @Range: -100 100
-    // @Units: m
-    // @Increment: 1
-    // @User: Standard
-
-    // @Param: _OFS_Z
-    // @DisplayName: Follow offsets in meters down
-    // @Description: Follow offsets in meters down. If positive, this vehicle will fly below the lead vehicle
-    // @Range: -100 100
-    // @Units: m
-    // @Increment: 1
-    // @User: Standard
     AP_GROUPINFO("_OFS", 7, AP_Follow, _offset_m, 0),
 
 #if !(APM_BUILD_TYPE(APM_BUILD_Rover))
-    // @Param: _YAW_BEHAVE
-    // @DisplayName: Follow yaw behaviour
-    // @Description: Follow yaw behaviour
-    // @Values: 0:None,1:Face Lead Vehicle,2:Same as Lead vehicle,3:Direction of Flight
-    // @User: Standard
     AP_GROUPINFO("_YAW_BEHAVE", 8, AP_Follow, _yaw_behave, 1),
 #endif
 
-    // @Param: _POS_P
-    // @DisplayName: Follow position error P gain
-    // @Description: Follow position error P gain. Converts the difference between desired vertical speed and actual speed into a desired acceleration that is passed to the throttle acceleration controller
-    // @Range: 0.01 1.00
-    // @Increment: 0.01
-    // @User: Standard
     AP_SUBGROUPINFO(_p_pos, "_POS_", 9, AP_Follow, AC_P),
 
-#if !(APM_BUILD_TYPE(APM_BUILD_Rover)) 
-    // @Param: _ALT_TYPE
-    // @DisplayName: Follow altitude type
-    // @Description: Follow altitude type
-    // @Values: 0:absolute, 1:relative, 3:terrain
-    // @User: Standard
+#if !(APM_BUILD_TYPE(APM_BUILD_Rover))
     AP_GROUPINFO("_ALT_TYPE", 10, AP_Follow, _alt_type, AP_FOLLOW_ALT_TYPE_DEFAULT),
 #endif
 
-    // @Param: _OPTIONS
-    // @DisplayName: Follow options
-    // @Description: Follow options bitmask
-    // @Values: 0:None,1: Mount Follows lead vehicle on mode enter
-    // @User: Standard
     AP_GROUPINFO("_OPTIONS", 11, AP_Follow, _options, 0),
-
-    // @Param: _ACCEL_NE
-    // @DisplayName: Acceleration limit for the horizontal kinematic input shaping
-    // @Description: Acceleration limit of the horizontal kinematic path generation used to determine how quickly the estimate varies in velocity
-    // @Range: 0 5
-    // @Units: m/s/s
-    // @User: Advanced
     AP_GROUPINFO("_ACCEL_NE", 12, AP_Follow, _accel_max_ne_mss, 2.5),
-
-    // @Param: _JERK_NE
-    // @DisplayName: Jerk limit for the horizontal kinematic input shaping
-    // @Description: Jerk limit of the horizontal kinematic path generation used to determine how quickly the estimate varies in acceleration
-    // @Range: 0 20
-    // @Units: m/s/s/s
-    // @User: Advanced
     AP_GROUPINFO("_JERK_NE", 13, AP_Follow, _jerk_max_ne_msss, 5.0),
-
-    // @Param: _ACCEL_D
-    // @DisplayName: Acceleration limit for the vertical kinematic input shaping
-    // @Description: Acceleration limit of the vertical kinematic path generation used to determine how quickly the estimate varies in velocity
-    // @Range: 0 2.5
-    // @Units: m/s/s
-    // @User: Advanced
     AP_GROUPINFO("_ACCEL_D", 14, AP_Follow, _accel_max_d_mss, 2.5),
-
-    // @Param: _JERK_D
-    // @DisplayName: Jerk limit for the vertical kinematic input shaping
-    // @Description: Jerk limit of the vertical kinematic path generation used to determine how quickly the estimate varies in acceleration
-    // @Range: 0 5
-    // @Units: m/s/s/s
-    // @User: Advanced
     AP_GROUPINFO("_JERK_D", 15, AP_Follow, _jerk_max_d_msss, 5.0),
-
-    // @Param: _ACCEL_H
-    // @DisplayName: Angular acceleration limit for the heading kinematic input shaping
-    // @Description: Angular acceleration limit of the heading kinematic path generation used to determine how quickly the estimate varies in angular velocity
-    // @Range: 0 90
-    // @Units: deg/s/s
-    // @User: Advanced
     AP_GROUPINFO("_ACCEL_H", 16, AP_Follow, _accel_max_h_degss, 90.0),
-
-    // @Param: _JERK_H
-    // @DisplayName: Angular jerk limit for the heading kinematic input shaping
-    // @Description: Angular jerk limit of the heading kinematic path generation used to determine how quickly the estimate varies in angular acceleration
-    // @Range: 0 360
-    // @Units: deg/s/s/s
-    // @User: Advanced
     AP_GROUPINFO("_JERK_H", 17, AP_Follow, _jerk_max_h_degsss, 360.0),
-
-    // @Param: _TIMEOUT
-    // @DisplayName: Follow timeout
-    // @Description: Follow position update from lead - timeout after x seconds
-    // @User: Standard
-    // @Units: s
     AP_GROUPINFO("_TIMEOUT", 18, AP_Follow, _timeout, AP_FOLLOW_TIMEOUT),
 
     AP_GROUPEND
 };
 
-// Constructor for AP_Follow. Initializes the position P-controller and sets up parameter defaults.
 AP_Follow::AP_Follow() :
     _p_pos(AP_FOLLOW_POS_P_DEFAULT)
 {
     _singleton = this;
     AP_Param::setup_object_defaults(this, var_info);
+
+    // Failover state
+    _isolation_suspected = false;
+    _became_leader_ms = 0;
+    _prev_leader_sysid = 0;
+    _role = DroneRole::FOLLOWER;
+    _is_new_leader = false;
+    _my_sysid = 0;
+    _last_leader_heartbeat_ms = 0;
+    _failover_active = false;
+    _alive_count = 0;
+    _failover_start_ms = 0;
+    _alive_ids_mask = 0;
+    _runtime_sysid = 0;
+    _dead_leader_sysid = 0;
+    _formation_established = false;
+    _last_leadership_broadcast_ms = 0;
+    _wants_follow_mode = false;
+    _last_any_heartbeat_ms = 0;
+    _came_online_ms = 0;
+    _failover_grace_ms = 0;
+    _in_follow_mode = false;
+    memset(_drone_heartbeat_ms,  0, sizeof(_drone_heartbeat_ms));
+    memset(_drone_lat,           0, sizeof(_drone_lat));
+    memset(_drone_lon,           0, sizeof(_drone_lon));
+    memset(_drone_pos_valid,     0, sizeof(_drone_pos_valid));
+    memset(_drone_reconnect_ms,  0, sizeof(_drone_reconnect_ms));
+    memset(_drone_custom_mode,   0, sizeof(_drone_custom_mode));
+    _follow_entry_ms = 0;
 }
 
+//==============================================================================
+// Dynamic Circle Formation
+//==============================================================================
+
+// Ghost avoidance removed — caused 90° formation offset when drones returned
+// with an inconsistent _dead_leader_sysid (e.g. D4 with FOLL_SYSID=0).
+// Collision risk with the dead leader is minimal: it RTLs within 5s and lands.
+float AP_Follow::get_ghost_safe_base_angle(uint8_t count) const
+{
+    (void)count;
+    return 0.0f;
+}
+
+Vector3f AP_Follow::get_circle_offset() const
+{
+    float z_ofs = _offset_m.get().z;
+
+    uint8_t count = _alive_count;
+    if (count <= 1) {
+        count = 4;
+    }
+
+    uint8_t leader_id = runtime_leader();
+    float radius = 6.0f;
+
+    // Always use nearest-slot when positions are available, even with 1 follower.
+    // With count=4 and 1 follower, nearest-slot picks the closest of the 4 slots
+    // so the drone stays on the same side instead of always defaulting to South.
+    // This prevents crossing through the leader when the count or leader changes.
+    bool use_nearest = leader_id >= 1 && leader_id <= 5 &&
+        _drone_pos_valid[leader_id - 1] &&
+        _drone_pos_valid[mavlink_system.sysid - 1];
+
+    uint8_t my_idx = use_nearest ? get_nearest_slot_index() : get_my_formation_index();
+
+    float base_angle = get_ghost_safe_base_angle(count);
+    float angle_rad = base_angle + (2.0f * M_PI * my_idx) / count;
+    float target_n  = -radius * cosf(angle_rad);
+    float target_e  =  radius * sinf(angle_rad);
+
+    return Vector3f(target_n, target_e, z_ofs);
+}
+
+uint8_t AP_Follow::get_nearest_slot_index() const
+{
+    uint8_t leader_id = runtime_leader();
+    if (leader_id < 1 || leader_id > SWARM_MAX_DRONES) return get_my_formation_index();
+    if (!_drone_pos_valid[leader_id - 1]) return get_my_formation_index();
+
+    float cos_lat = cosf(radians(_drone_lat[leader_id - 1] * 1.0e-7f));
+
+    // Collect relative positions (NE) of all alive followers
+    struct DronePos { uint8_t sysid; float dn, de; };
+    DronePos drones[SWARM_MAX_DRONES];
+    uint8_t n = 0;
+
+    for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
+        if (id == leader_id) continue;
+        if (!(_alive_ids_mask & (1 << (id - 1)))) continue;
+        if (!_drone_pos_valid[id - 1]) return get_my_formation_index();
+
+        float dn = (_drone_lat[id - 1] - _drone_lat[leader_id - 1]) * 1.0e-7f * 111319.5f;
+        float de = (_drone_lon[id - 1] - _drone_lon[leader_id - 1]) * 1.0e-7f * 111319.5f * cos_lat;
+        drones[n++] = {id, dn, de};
+    }
+
+    if (n == 0) return 0;
+
+    // slot_count mirrors get_circle_offset(): 4-slot fallback when only 1 follower.
+    // This lets a solo follower stay on whichever side it is (N/S/E/W) instead of
+    // always being forced to South (slot 0), which would cross through the leader.
+    const uint8_t slot_count = (n <= 1) ? 4 : n;
+    const float radius = 6.0f;
+    float base_angle = get_ghost_safe_base_angle(slot_count);
+    float slot_n[SWARM_MAX_DRONES], slot_e[SWARM_MAX_DRONES];
+    for (uint8_t i = 0; i < slot_count; i++) {
+        float a = base_angle + (2.0f * M_PI * i) / slot_count;
+        slot_n[i] = -radius * cosf(a);
+        slot_e[i] =  radius * sinf(a);
+    }
+
+    uint8_t drone_to_slot[SWARM_MAX_DRONES];
+
+    // -------------------------------------------------------------------------
+    // SPECIAL CASE: single follower — find the nearest slot among the 4.
+    // Avoids crossing through the leader when the count or leader changes.
+    // -------------------------------------------------------------------------
+    if (n == 1) {
+        float min_d2 = 1e30f;
+        uint8_t best_s = 0;
+        for (uint8_t s = 0; s < slot_count; s++) {
+            float dist_n = drones[0].dn - slot_n[s];
+            float dist_e = drones[0].de - slot_e[s];
+            float d2 = dist_n * dist_n + dist_e * dist_e;
+            if (d2 < min_d2) { min_d2 = d2; best_s = s; }
+        }
+        return best_s;
+    }
+
+    // -------------------------------------------------------------------------
+    // STRATEGY A: FAILOVER (ANGULAR ROTATION)
+    // Drones already in circular formation — sort by angle and try all n cyclic rotations,
+    // choosing the one that minimises total angular cost.
+    // -------------------------------------------------------------------------
+    bool drone_assigned[SWARM_MAX_DRONES] = {};
+    bool slot_assigned[SWARM_MAX_DRONES]  = {};
+
+    if (_formation_established) {
+        float drone_angle[SWARM_MAX_DRONES];
+        uint8_t drone_order[SWARM_MAX_DRONES];
+        float slot_angle[SWARM_MAX_DRONES];
+        uint8_t slot_order[SWARM_MAX_DRONES];
+
+        for (uint8_t i = 0; i < n; i++) {
+            drone_angle[i] = atan2f(drones[i].de, drones[i].dn);
+            drone_order[i] = i;
+            slot_angle[i]  = atan2f(slot_e[i], slot_n[i]);
+            slot_order[i]  = i;
+        }
+
+        for (uint8_t i = 1; i < n; i++) {
+            for (uint8_t j = i; j > 0 && drone_angle[drone_order[j]] < drone_angle[drone_order[j-1]]; j--) {
+                uint8_t t = drone_order[j]; drone_order[j] = drone_order[j-1]; drone_order[j-1] = t;
+            }
+            for (uint8_t j = i; j > 0 && slot_angle[slot_order[j]] < slot_angle[slot_order[j-1]]; j--) {
+                uint8_t t = slot_order[j]; slot_order[j] = slot_order[j-1]; slot_order[j-1] = t;
+            }
+        }
+
+        float best_cost = 1e30f;
+        uint8_t best_k = 0;
+        for (uint8_t k = 0; k < n; k++) {
+            float cost = 0.0f;
+            for (uint8_t i = 0; i < n; i++) {
+                float diff = fabsf(wrap_PI(drone_angle[drone_order[i]] - slot_angle[slot_order[(i + k) % n]]));
+                cost += diff;
+            }
+            if (cost < best_cost) { best_cost = cost; best_k = k; }
+        }
+
+        for (uint8_t i = 0; i < n; i++) {
+            drone_to_slot[drone_order[i]] = slot_order[(i + best_k) % n];
+        }
+    }
+    // -------------------------------------------------------------------------
+    // STRATEGY B: STARTUP (EUCLIDEAN)
+    // -------------------------------------------------------------------------
+    else {
+        for (uint8_t step = 0; step < n; step++) {
+            float min_d2 = 1e30f;
+            uint8_t best_d = 0, best_s = 0;
+
+            for (uint8_t d = 0; d < n; d++) {
+                if (drone_assigned[d]) continue;
+                for (uint8_t s = 0; s < n; s++) {
+                    if (slot_assigned[s]) continue;
+                    float dist_n = drones[d].dn - slot_n[s];
+                    float dist_e = drones[d].de - slot_e[s];
+                    float d2 = dist_n * dist_n + dist_e * dist_e;
+                    if (d2 < min_d2) { min_d2 = d2; best_d = d; best_s = s; }
+                }
+            }
+            drone_assigned[best_d] = true;
+            slot_assigned[best_s]  = true;
+            drone_to_slot[best_d]  = best_s;
+        }
+    }
+
+    for (uint8_t d = 0; d < n; d++) {
+        if (drones[d].sysid == mavlink_system.sysid) {
+            return drone_to_slot[d];
+        }
+    }
+
+    return 0;
+}
+
+uint8_t AP_Follow::get_my_formation_index() const
+{
+    uint8_t current_leader = runtime_leader();
+
+    // Normal path: use alive mask to skip dead drones
+    if (_alive_ids_mask != 0) {
+        uint8_t index = 0;
+        for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
+            if (id == current_leader) continue;
+            if (!(_alive_ids_mask & (1 << (id - 1)))) continue;
+            if (id == mavlink_system.sysid) return index;
+            index++;
+        }
+    }
+
+    // Fallback: alive mask not populated yet (startup).
+    // Assign a unique slot purely from SYSID order so no two drones share the same slot.
+    uint8_t index = 0;
+    for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
+        if (id == current_leader) continue;
+        if (id == mavlink_system.sysid) return index;
+        index++;
+    }
+    return 0;
+}
+
+uint8_t AP_Follow::find_next_standby(uint8_t new_leader_sysid, uint8_t dead_leader_sysid) const
+{
+    const uint8_t *priority = STANDBY_PRIORITY;
+    uint32_t now = AP_HAL::millis();
+    for (uint8_t i = 0; i < SWARM_MAX_DRONES; i++) {
+        uint8_t id = priority[i];
+        if (id == new_leader_sysid) continue;
+        if (id == mavlink_system.sysid) continue;
+        // Explicitly exclude the just-failed leader — its heartbeat may be only ~3s old
+        // (failover threshold < HEARTBEAT_TIMEOUT_MS), so alive_state hasn't dropped it yet.
+        if (dead_leader_sysid != 0 && id == dead_leader_sysid) continue;
+        if (_drone_heartbeat_ms[id - 1] == 0) continue;
+        if ((now - _drone_heartbeat_ms[id - 1]) > HEARTBEAT_TIMEOUT_MS) continue;
+        return id;
+    }
+    return 0;
+}
 
 //==============================================================================
 // Target Estimation Update Functions
 //==============================================================================
 
-// Projects and updates the estimated target position, velocity, and heading based on last known data and configured input shaping.
 void AP_Follow::update_estimates()
 {
     WITH_SEMAPHORE(_follow_sem);
 
-    // check for target: if no valid target, invalidate estimate
+    // Recompute ALIVE_N/ALIVE_IDS from directly received heartbeats
+    update_alive_state();
+
+    // Leader periodically re-announces itself ("SWARM: LEADER=X").
+    // Drones returning after being offline receive this STATUSTEXT and
+    // update _runtime_sysid without needing the bridge.
+    // Guard: only send if continuously online (last_any is recent).
+    // Prevents an ex-leader that returns from falsely announcing itself
+    // before receiving the actual leader's broadcast.
+    if (_role == DroneRole::LEADER) {
+        uint32_t now_ms = AP_HAL::millis();
+        bool was_online = (_last_any_heartbeat_ms != 0 &&
+                           (now_ms - _last_any_heartbeat_ms) < RECONNECT_BLOCK_MS);
+        // Block broadcast for RECONNECT_BLOCK_MS after re-entry so we can receive the
+        // real leader's SWARM announcement before potentially announcing ourselves.
+        bool recently_came_online = (_came_online_ms != 0 && (now_ms - _came_online_ms) < RECONNECT_BLOCK_MS);
+        if (was_online && !recently_came_online &&
+            now_ms - _last_leadership_broadcast_ms > LEADERSHIP_BROADCAST_MS) {
+            _last_leadership_broadcast_ms = now_ms;
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SWARM: LEADER=%d", mavlink_system.sysid);
+        }
+    }
+
+    // Save own position for nearest-slot assignment
+    if (mavlink_system.sysid >= 1 && mavlink_system.sysid <= SWARM_MAX_DRONES) {
+        Location own_loc;
+        if (AP::ahrs().get_location(own_loc)) {
+            uint8_t my_idx = mavlink_system.sysid - 1;
+            _drone_lat[my_idx]       = own_loc.lat;
+            _drone_lon[my_idx]       = own_loc.lng;
+            _drone_pos_valid[my_idx] = true;
+        }
+    }
+
     if (!have_target()) {
         clear_dist_and_bearing_to_target();
         _estimate_valid = false;
         return;
     }
 
-    // if sysid changed, reset the estimation state
-    if (_sysid != _sysid_used) {
-        _sysid_used = _sysid;
+    if (runtime_leader() != (uint8_t)_sysid_used) {
+        _sysid_used = runtime_leader();
         _estimate_valid = false;
     }
 
     const uint32_t now = AP_HAL::millis();
 
-    // calculate time since last location update in seconds
     const float dt = (now - _last_location_update_ms) * 0.001f;
 
-    // project target's position and velocity forward using simple kinematics
     Vector3f delta_pos_m = _target_vel_ned_ms * dt + _target_accel_ned_mss * 0.5f * sq(dt);
     Vector3f delta_vel_ms = _target_accel_ned_mss * dt;
     float delta_heading_rad = radians(_target_heading_rate_degs) * dt;
 
-    // calculate time since last estimation update
     const float e_dt = (now - _last_estimation_update_ms) * 0.001f;
 
     const bool valid_kinematic_params = (_accel_max_ne_mss > 0.0f) && (_jerk_max_ne_msss > 0.0f) &&
                                 (_accel_max_d_mss > 0.0f) && (_jerk_max_d_msss > 0.0f) &&
                                 (_accel_max_h_degss > 0.0f) && (_jerk_max_h_degsss > 0.0f);
-    
-    if (_estimate_valid && valid_kinematic_params) {
-        // update X/Y position, velocity, acceleration with shaping
-        update_pos_vel_accel_xy(_estimate_pos_ned_m.xy(), _estimate_vel_ned_ms.xy(), _estimate_accel_ned_mss.xy(), e_dt, Vector2f(), Vector2f(), Vector2f());
 
-        // update Z axis position, velocity, acceleration without shaping (direct update)
+    if (_estimate_valid && valid_kinematic_params) {
+        update_pos_vel_accel_xy(_estimate_pos_ned_m.xy(), _estimate_vel_ned_ms.xy(), _estimate_accel_ned_mss.xy(), e_dt, Vector2f(), Vector2f(), Vector2f());
         update_pos_vel_accel(_estimate_pos_ned_m.z, _estimate_vel_ned_ms.z, _estimate_accel_ned_mss.z, e_dt, 0.0, 0.0, 0.0);
 
-        // apply horizontal shaping to refine estimate toward projected target state
         shape_pos_vel_accel_xy(_target_pos_ned_m.xy() + delta_pos_m.xy().topostype(), _target_vel_ned_ms.xy() + delta_vel_ms.xy(), _target_accel_ned_mss.xy(),
                                _estimate_pos_ned_m.xy(), _estimate_vel_ned_ms.xy(), _estimate_accel_ned_mss.xy(),
                                0.0, _accel_max_ne_mss, _jerk_max_ne_msss, e_dt, false);
 
-        // apply angular shaping for heading estimate
         shape_angle_vel_accel(radians(_target_heading_deg) + delta_heading_rad, radians(_target_heading_rate_degs), 0.0,
                               _estimate_heading_rad, _estimate_heading_rate_rads, _estimate_heading_accel_radss,
                               0.0, 0.0, radians(_accel_max_h_degss),
                               radians(_jerk_max_h_degsss), e_dt, false);
 
-        // update heading angle separately to maintain proper wrapping [-PI, PI]
         postype_t estimate_heading_rad = _estimate_heading_rad;
         update_pos_vel_accel(estimate_heading_rad, _estimate_heading_rate_rads, _estimate_heading_accel_radss, e_dt, 0.0, 0.0, 0.0);
         _estimate_heading_rad = wrap_PI(float(estimate_heading_rad));
     } else {
-        // no valid estimate yet: initialise from latest target position
         _estimate_pos_ned_m = _target_pos_ned_m + delta_pos_m.topostype();
         _estimate_vel_ned_ms = _target_vel_ned_ms + delta_vel_ms;
         _estimate_accel_ned_mss = _target_accel_ned_mss;
-        _estimate_heading_rad = radians(_target_heading_deg) + delta_heading_rad;  
-        _estimate_heading_rate_rads = radians(_target_heading_rate_degs);  
+        _estimate_heading_rad = radians(_target_heading_deg) + delta_heading_rad;
+        _estimate_heading_rate_rads = radians(_target_heading_rate_degs);
         _estimate_valid = true;
     }
 
     Vector3f offset_m = _offset_m.get();
 
-    // calculate estimated position and velocity with offsets applied
     if (offset_m.is_zero() || (_offset_type == AP_FOLLOW_OFFSET_TYPE_NED)) {
-        // offsets are in NED frame: simple addition
         _ofs_estimate_pos_ned_m = _estimate_pos_ned_m + offset_m.topostype();
         _ofs_estimate_vel_ned_ms = _estimate_vel_ned_ms;
         _ofs_estimate_accel_ned_mss = _estimate_accel_ned_mss;
     } else {
-        // offsets are in FRD frame: rotate by heading
         offset_m.xy().rotate(_estimate_heading_rad);
         _ofs_estimate_pos_ned_m = _estimate_pos_ned_m + offset_m.topostype();
         _ofs_estimate_vel_ned_ms = _estimate_vel_ned_ms;
         _ofs_estimate_accel_ned_mss = _estimate_accel_ned_mss;
-        // with kinematic shaping of heading we can improve our offset velocity and acceleration of the offset
         if (valid_kinematic_params) {
             Vector3f offset_cross = offset_m.cross(Vector3f{0.0, 0.0, 1.0});
             float offset_length_m = offset_m.length();
@@ -323,64 +459,102 @@ void AP_Follow::update_estimates()
         }
     }
 
-    // update the distance and bearing to the target
     update_dist_and_bearing_to_target();
 
     _last_estimation_update_ms = now;
 
-    // Check if the target is within the maximum distance
     Vector3p current_position_ned_m;
     if (!AP::ahrs().get_relative_position_NED_origin(current_position_ned_m)) {
-        // no idea where we are; knowing where other things are won't help.
         _estimate_valid = false;
         return;
     }
     const Vector3p dist_vec_ned_m = _target_pos_ned_m - current_position_ned_m;
-    // If _dist_max_m is not positive, we don't check the distance
     if (is_positive(_dist_max_m.get()) && (dist_vec_ned_m.length() > _dist_max_m)) {
-        // target is too far away, mark the estimate invalid
         _estimate_valid = false;
     }
 }
-
 
 //==============================================================================
 // Target Information Retrieval Functions
 //==============================================================================
 
-// Retrieves the estimated target position, velocity, and acceleration in the NED frame (relative to origin).
 bool AP_Follow::get_target_pos_vel_accel_NED_m(Vector3p &pos_ned_m, Vector3f &vel_ned_ms, Vector3f &accel_ned_mss) const
 {
     if (!_estimate_valid) {
         return false;
     }
-
     pos_ned_m = _estimate_pos_ned_m;
     vel_ned_ms = _estimate_vel_ned_ms;
     accel_ned_mss = _estimate_accel_ned_mss;
-
     return true;
 }
 
-// Retrieves the estimated target position, velocity, and acceleration in the NED frame, including configured offsets.
 bool AP_Follow::get_ofs_pos_vel_accel_NED_m(Vector3p &pos_ofs_ned_m, Vector3f &vel_ofs_ned_ms, Vector3f &accel_ofs_ned_mss) const
 {
     if (!_estimate_valid) {
         return false;
     }
 
-    pos_ofs_ned_m = _ofs_estimate_pos_ned_m;
-    vel_ofs_ned_ms = _ofs_estimate_vel_ned_ms;
-    accel_ofs_ned_mss = _ofs_estimate_accel_ned_mss;
+    // Hover for 8s after leader failover (RECONNECT_BLOCK_MS).
+    // Gives the dead leader time to leave the area before followers converge.
+    const uint32_t now_ofs = AP_HAL::millis();
+    if (_failover_grace_ms != 0 && (now_ofs - _failover_grace_ms) < RECONNECT_BLOCK_MS) {
+        return false;
+    }
+
+    Vector3f offset_m = get_circle_offset();
+
+    // Apply offset (direct NED or rotated by leader heading)
+    if (offset_m.is_zero() || (_offset_type == AP_FOLLOW_OFFSET_TYPE_NED)) {
+        pos_ofs_ned_m = _estimate_pos_ned_m + offset_m.topostype();
+        vel_ofs_ned_ms = _estimate_vel_ned_ms;
+        accel_ofs_ned_mss = _estimate_accel_ned_mss;
+    } else {
+        offset_m.xy().rotate(_estimate_heading_rad);
+        pos_ofs_ned_m = _estimate_pos_ned_m + offset_m.topostype();
+        vel_ofs_ned_ms = _estimate_vel_ned_ms;
+        accel_ofs_ned_mss = _estimate_accel_ned_mss;
+
+        const bool valid_kinematic_params = (_accel_max_ne_mss > 0.0f) && (_jerk_max_ne_msss > 0.0f);
+        if (valid_kinematic_params) {
+            Vector3f offset_cross = offset_m.cross(Vector3f{0.0, 0.0, 1.0});
+            float offset_length_m = offset_m.length();
+            vel_ofs_ned_ms += offset_cross * offset_length_m * _estimate_heading_rate_rads;
+            accel_ofs_ned_mss += offset_cross * offset_length_m * _estimate_heading_accel_radss;
+        }
+    }
+
+    // Transit altitude: while moving to the slot after entering FOLLOW mode, fly
+    // 1m below the formation altitude to pass under existing drones safely.
+    // Active for 60s after FOLLOW mode entry.
+    // Beyond 2m from slot: full 1m below. Within 0.5m: normal altitude. Linear blend in between.
+    if (_follow_entry_ms != 0 && (AP_HAL::millis() - _follow_entry_ms) < 60000U) {
+        Vector3p my_pos_ned_m;
+        if (AP::ahrs().get_relative_position_NED_origin(my_pos_ned_m)) {
+            const float h_dist_m = (pos_ofs_ned_m.xy() - my_pos_ned_m.xy()).tofloat().length();
+            const float far_m  = 2.0f;
+            const float near_m = 0.5f;
+            float z_offset = 0.0f;
+            if (h_dist_m >= far_m) {
+                z_offset = 1.0f;
+            } else if (h_dist_m > near_m) {
+                z_offset = (h_dist_m - near_m) / (far_m - near_m);
+            }
+            if (z_offset > 0.05f) {
+                pos_ofs_ned_m.z += (postype_t)z_offset;  // NED +Z = down: 1m below formation altitude during transit
+                vel_ofs_ned_ms.z   = 0.0f;
+                accel_ofs_ned_mss.z = 0.0f;
+            }
+        }
+    }
 
     return true;
 }
 
-// Retrieves distance vectors (with and without configured offsets) and the target’s velocity, all in the NED frame.
 bool AP_Follow::get_target_dist_and_vel_NED_m(Vector3f &dist_ned, Vector3f &dist_with_offs, Vector3f &vel_ned)
 {
     WITH_SEMAPHORE(_follow_sem);
-    
+
     if (!_estimate_valid) {
         return false;
     }
@@ -399,20 +573,16 @@ bool AP_Follow::get_target_dist_and_vel_NED_m(Vector3f &dist_ned, Vector3f &dist
     return true;
 }
 
-// Retrieves the estimated target heading and heading rate in radians.
 bool AP_Follow::get_heading_heading_rate_rad(float &heading_rad, float &heading_rate_rads) const
 {
     if (!_estimate_valid) {
         return false;
     }
-
-    // return latest heading estimate
     heading_rad = _estimate_heading_rad;
     heading_rate_rads = _estimate_heading_rate_rads;
     return true;
 }
 
-// Retrieves the target's estimated global location and estimated velocity
 bool AP_Follow::get_target_location_and_velocity(Location &loc, Vector3f &vel_ned)
 {
     WITH_SEMAPHORE(_follow_sem);
@@ -420,18 +590,13 @@ bool AP_Follow::get_target_location_and_velocity(Location &loc, Vector3f &vel_ne
     if (!_estimate_valid) {
         return false;
     }
-
     if (!AP::ahrs().get_location_from_origin_offset_NED(loc, _estimate_pos_ned_m)) {
         return false;
     }
     vel_ned = _estimate_vel_ned_ms;
-
-    // The frame requested by FOLL_ALT_TYPE may not be the frame of location returned by ahrs. 
-    // Make sure we give the caller the frame they have asked for.
     return loc.change_alt_frame(_alt_type);
 }
 
-// Retrieves the target's estimated global location including configured offsets, and estimated velocity,  for LUA bindings.
 bool AP_Follow::get_target_location_and_velocity_ofs(Location &loc, Vector3f &vel_ned)
 {
     WITH_SEMAPHORE(_follow_sem);
@@ -442,178 +607,327 @@ bool AP_Follow::get_target_location_and_velocity_ofs(Location &loc, Vector3f &ve
     if (!AP::ahrs().get_location_from_origin_offset_NED(loc, _ofs_estimate_pos_ned_m)) {
         return false;
     }
-
     vel_ned = _ofs_estimate_vel_ned_ms;
     return true;
 }
 
-// Retrieves the estimated target heading in degrees (0° = North, 90° = East) for LUA bindings.
 bool AP_Follow::get_target_heading_deg(float &heading_deg)
 {
     WITH_SEMAPHORE(_follow_sem);
-    
+
     if (!_estimate_valid) {
         return false;
     }
-
-    // return latest heading estimate
     heading_deg = degrees(_estimate_heading_rad);
     return true;
 }
 
-// Retrieves the estimated target heading in degrees (0° = North, 90° = East) for LUA bindings.
 bool AP_Follow::get_target_heading_rate_degs(float &heading_rate_degs)
 {
     WITH_SEMAPHORE(_follow_sem);
-    
+
     if (!_estimate_valid) {
         return false;
     }
-
-    // return latest heading estimate
     heading_rate_degs = degrees(_estimate_heading_rate_rads);
     return true;
 }
-
 
 //==============================================================================
 // MAVLink Message Handling
 //==============================================================================
 
-// Handles incoming MAVLink messages to update the target's position, velocity, and heading.
 void AP_Follow::handle_msg(const mavlink_message_t &msg)
 {
-    // Invalidate the estimate if no position update has been received within the timeout period.
-    // If using automatic sysid tracking, clear the sysid and reset tracking state.
-    if ((_last_location_update_ms == 0) ||
-        (AP_HAL::millis() - _last_location_update_ms > AP_FOLLOW_SYSID_TIMEOUT_MS)) {
-        if (_automatic_sysid) {
-            _sysid.set(0);         // clear target system ID
-            _sysid_used = 0;       // reset used sysid tracking
-        }
-        _estimate_valid = false;   // mark estimate as invalid
-        _using_follow_target = false; // reset follow-target usage flag
-    }
-
-    if (!should_handle_message(msg)) {
-        // ignore message if filtering rules reject it (e.g., wrong sysid)
+    // IMPORTANT: process heartbeats from ALL drones BEFORE the sysid filter.
+    // should_handle_message() rejects messages that are not from the leader,
+    // but STANDBY needs the leader's heartbeat to monitor the timeout.
+    // Since the leader passes the filter, its heartbeat is processed here AND in the switch.
+    // Ignore our own messages
+    if (msg.sysid == mavlink_system.sysid) {
         return;
     }
 
-    // decode MAVLink message
+    // HEARTBEAT — track all drones (1..SWARM_MAX) for autonomous ALIVE_N computation
+    if (msg.msgid == MAVLINK_MSG_ID_HEARTBEAT && msg.sysid >= 1 && msg.sysid <= SWARM_MAX_DRONES) {
+        handle_heartbeat(msg);
+    }
+
+    // GLOBAL_POSITION_INT — store all drone positions for nearest-slot assignment.
+    // Blocked in two cases:
+    //  1. Stale heartbeat (≥5s gap) — GPI may arrive before the heartbeat in a
+    //     reconnect burst; _drone_reconnect_ms not yet set. Blocking prevents a
+    //     ground position from entering the cache.
+    //  2. recently_reconnected — the 8s window after the first post-reconnect heartbeat.
+    if (msg.msgid == MAVLINK_MSG_ID_GLOBAL_POSITION_INT && msg.sysid >= 1 && msg.sysid <= SWARM_MAX_DRONES) {
+        mavlink_global_position_int_t gpi;
+        mavlink_msg_global_position_int_decode(&msg, &gpi);
+        uint8_t idx = msg.sysid - 1;
+        uint32_t now = AP_HAL::millis();
+        uint32_t hb_last = _drone_heartbeat_ms[idx];
+        bool hb_was_stale = (hb_last != 0 && (now - hb_last) >= HEARTBEAT_TIMEOUT_MS);
+        uint32_t rc_ms = _drone_reconnect_ms[idx];
+        bool recently_reconnected = (rc_ms != 0 && (now - rc_ms) < RECONNECT_BLOCK_MS);
+        // Also reject position if the drone is below the airborne threshold — it is still on the
+        // ground or just lifting off. The reconnect window may expire before the drone reaches
+        // altitude if takeoff is slow, so this ensures ground position never corrupts nearest-slot.
+        bool drone_airborne = (gpi.relative_alt > (int32_t)AIRBORNE_ALT_MM);
+        if (!hb_was_stale && !recently_reconnected && drone_airborne) {
+            _drone_lat[idx]       = gpi.lat;
+            _drone_lon[idx]       = gpi.lon;
+            _drone_pos_valid[idx] = true;
+        } else {
+            _drone_pos_valid[idx] = false;
+        }
+    }
+
+    // STATUSTEXT — parse STANDBY failover announcements directly in C++,
+    // without relying on the bridge to interpret and relay NEW_LEADER.
+    // This allows Scenario B (dead bridge) to work autonomously.
+    if (msg.msgid == MAVLINK_MSG_ID_STATUSTEXT) {
+        mavlink_statustext_t pkt;
+        mavlink_msg_statustext_decode(&msg, &pkt);
+        uint8_t new_leader = 0, new_standby = 0;
+        if (sscanf(pkt.text, "FAILOVER: LEADER=%hhu STANDBY=%hhu", &new_leader, &new_standby) == 2) {
+            if (new_leader != mavlink_system.sysid) {
+                if (_runtime_sysid != new_leader || !_failover_active) {
+                    _dead_leader_sysid = runtime_leader();
+                    _runtime_sysid = new_leader;
+                    _sysid_used = 0;
+                    _estimate_valid = false;
+                    _using_follow_target = false;
+                    _role = DroneRole::FOLLOWER;
+                    _formation_established = true;
+                    _failover_active = true;
+                    _failover_start_ms = AP_HAL::millis();
+                    _is_new_leader = false;
+                    _last_leader_heartbeat_ms = AP_HAL::millis();
+                    _failover_grace_ms = AP_HAL::millis();
+                    // Transit altitude starts when the grace period ends (8s):
+                    // drones fly 1m below the target slot during transit.
+                    _follow_entry_ms = AP_HAL::millis() + RECONNECT_BLOCK_MS;
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                        "Follow: failover C++ → leader=%d", new_leader);
+                }
+            }
+            // STANDBY role is now determined autonomously by auto-STANDBY
+        }
+
+        // Periodic leader broadcast ("SWARM: LEADER=X") — a returning drone
+        // updates the current leader without needing the bridge.
+        uint8_t swarm_leader = 0;
+        if (sscanf(pkt.text, "SWARM: LEADER=%hhu", &swarm_leader) == 1) {
+            // Update whenever we're not already in FOLLOW mode tracking this leader.
+            // Key case: D4 (ex-leader) comes back in GUIDED mode. Its _runtime_sysid
+            // may already equal swarm_leader (auto-detected before dying), so checking
+            // _runtime_sysid != swarm_leader would silently skip the mode switch.
+            // _in_follow_mode is the authoritative signal: if we're not in FOLLOW mode,
+            // we always need to switch, regardless of _runtime_sysid.
+            bool need_switch = !_in_follow_mode || (_runtime_sysid != swarm_leader);
+            bool leader_changed = (_runtime_sysid != swarm_leader);
+            if (swarm_leader != 0 && swarm_leader != mavlink_system.sysid) {
+                if (leader_changed) {
+                    // Leader changed: full reset so we re-acquire the new leader's position
+                    _runtime_sysid = swarm_leader;
+                    _sysid_used = 0;
+                    _estimate_valid = false;
+                    _role = DroneRole::FOLLOWER;
+                    _is_new_leader = false;
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: current leader = D%d (SWARM broadcast)", swarm_leader);
+                }
+                // Always update these on every SWARM broadcast
+                _failover_active = true;
+                _formation_established = true;
+                _last_leader_heartbeat_ms = AP_HAL::millis();
+                if (need_switch) {
+                    _wants_follow_mode = true;
+                }
+            }
+        }
+        return;
+    }
+
+    // Timeout e reset de sysid automático
+    if ((_last_location_update_ms == 0) ||
+        (AP_HAL::millis() - _last_location_update_ms > AP_FOLLOW_SYSID_TIMEOUT_MS)) {
+        // Don't reset _runtime_sysid if it was set by a SWARM/FAILOVER broadcast
+        // (_failover_active=true). FOLL_SYSID=0 auto-detect must not override the
+        // manually-assigned leader after a drone returns from being offline.
+        if (_automatic_sysid && !_failover_active) {
+            _runtime_sysid = 0;
+            _sysid_used = 0;
+        }
+        _estimate_valid = false;
+        _using_follow_target = false;
+    }
+
+    if (!should_handle_message(msg)) {
+        return;
+    }
+
     bool updated = false;
 
     switch (msg.msgid) {
     case MAVLINK_MSG_ID_GLOBAL_POSITION_INT: {
-        // handle standard global position messages
         updated = handle_global_position_int_message(msg);
         break;
     }
     case MAVLINK_MSG_ID_FOLLOW_TARGET: {
-        // handle follow-target specific messages
         updated = handle_follow_target_message(msg);
+        break;
+    }
+    case MAVLINK_MSG_ID_HEARTBEAT: {
+        // Leader heartbeat — already handled above; case here prevents the default branch
+        break;
+    }
+    case MAVLINK_MSG_ID_NAMED_VALUE_INT: {
+        mavlink_named_value_int_t pkt;
+        mavlink_msg_named_value_int_decode(&msg, &pkt);
+
+        // ALIVE_N and ALIVE_IDS are ignored — _alive_count and _alive_ids_mask are
+        // computed locally by update_alive_state() from received heartbeats.
+        // Bridge override caused wrong counts when apply_failover() included dead
+        // drones in state["followers"].
+        if (strncmp(pkt.name, "NEW_LEADER", 10) == 0) {
+            uint8_t current_swarm_leader = (uint8_t)pkt.value;
+
+            if (current_swarm_leader != mavlink_system.sysid) {
+                if (_runtime_sysid != current_swarm_leader || !_failover_active) {
+                    _dead_leader_sysid = runtime_leader();
+                    _runtime_sysid = current_swarm_leader;
+                    _sysid_used = 0;
+                    _estimate_valid = false;
+                    _using_follow_target = false;
+
+                    _role = DroneRole::FOLLOWER;
+                    _failover_active = true;
+                    _formation_established = true;
+                    _failover_start_ms = AP_HAL::millis();
+                    _is_new_leader = false;
+                    _last_leader_heartbeat_ms = AP_HAL::millis();
+                    _follow_entry_ms = AP_HAL::millis() + RECONNECT_BLOCK_MS;
+
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: following Drone %d (circular formation)", current_swarm_leader);
+                }
+            } else {
+                // I AM THE LEADER — full failover state reset
+                if (_failover_active || _role != DroneRole::LEADER) {
+                    _failover_active = false;
+                    _dead_leader_sysid = 0;
+                    _role = DroneRole::LEADER;
+                    _runtime_sysid = mavlink_system.sysid;
+
+                    // Reset alive counters — will be recomputed
+                    _alive_count = 0;
+                    _alive_ids_mask = 0;
+
+                    // Clear stale heartbeats so they don't skew the initial count
+                    uint32_t now = AP_HAL::millis();
+                    for (uint8_t i = 0; i < SWARM_MAX_DRONES; i++) {
+                        if (i != mavlink_system.sysid - 1) {
+                            if (_drone_heartbeat_ms[i] != 0 && (now - _drone_heartbeat_ms[i]) > HEARTBEAT_TIMEOUT_MS) {
+                                _drone_heartbeat_ms[i] = 0;
+                            }
+                        }
+                    }
+                    
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: returned as LEADER, failover reset");
+                }
+            }
+        }
+        
+        else if (strncmp(pkt.name, "NEW_STANDB", 10) == 0) {
+            uint8_t new_standby_sysid = (uint8_t)pkt.value;
+            if (new_standby_sysid == mavlink_system.sysid) {
+                if (_role != DroneRole::STANDBY) {
+                    _role = DroneRole::STANDBY;
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: I am the new STANDBY");
+                }
+            }
+        }
+        // ALIVE_IDS ignored — see ALIVE_N comment above.
         break;
     }
     }
 
     if (updated) {
-        // Check if estimate needs reset based on position and velocity errors
         if (estimate_error_too_large()) {
             _estimate_valid = false;
         }
-
 #if HAL_LOGGING_ENABLED
-        // log current follow diagnostic data
         Log_Write_FOLL();
 #endif
     }
 }
 
-// Returns true if the incoming MAVLink message should be processed for target updates.
 bool AP_Follow::should_handle_message(const mavlink_message_t &msg) const
 {
-    // exit immediately if not enabled
     if (!_enabled) {
         return false;
     }
+    
+    // Accept messages from the bridge (SYSID=254)
+    if (msg.sysid == 254) {
+        return true;
+    }
 
-    // skip our own messages
     if (msg.sysid == mavlink_system.sysid) {
         return false;
     }
 
-    // skip message if not from our target
-    if (_sysid != 0 && msg.sysid != _sysid) {
+    if (runtime_leader() != 0 && msg.sysid != runtime_leader()) {
         return false;
     }
-
+    
     return true;
 }
 
-// Checks whether the current estimate should be reset based on position and velocity errors.
 bool AP_Follow::estimate_error_too_large() const
 {
     const float timeout_sec = _timeout;
 
-    // Calculate position thresholds based on maximum acceleration then deceleration for the timeout duration
     const float pos_thresh_horiz_m = _accel_max_ne_mss.get() * sq(timeout_sec * 0.5);
     const float pos_thresh_vert_m  = _accel_max_d_mss.get()  * sq(timeout_sec * 0.5);
 
-    // Calculate velocity thresholds using the new helper function
     const float vel_thresh_horiz_ms = calc_max_velocity_change(_accel_max_ne_mss.get(), _jerk_max_ne_msss.get(), timeout_sec);
     const float vel_thresh_vert_ms  = calc_max_velocity_change(_accel_max_d_mss.get(), _jerk_max_d_msss.get(), timeout_sec);
 
-    // Calculate current position and velocity errors
     const Vector3f pos_error = _estimate_pos_ned_m.tofloat() - _target_pos_ned_m.tofloat();
     const Vector3f vel_error = _estimate_vel_ned_ms - _target_vel_ned_ms;
 
-    const Vector2f pos_error_xy = pos_error.xy();
-    const float pos_error_z = pos_error.z;
-    const Vector2f vel_error_xy = vel_error.xy();
-    const float vel_error_z = vel_error.z;
-
-    // Check horizontal and vertical separately
-    const bool pos_horiz_bad = pos_error_xy.length() > pos_thresh_horiz_m;
-    const bool vel_horiz_bad = vel_error_xy.length() > vel_thresh_horiz_ms;
-    const bool pos_vert_bad = fabsf(pos_error_z) > pos_thresh_vert_m;
-    const bool vel_vert_bad = fabsf(vel_error_z) > vel_thresh_vert_ms;
+    const bool pos_horiz_bad = pos_error.xy().length() > pos_thresh_horiz_m;
+    const bool vel_horiz_bad = vel_error.xy().length() > vel_thresh_horiz_ms;
+    const bool pos_vert_bad  = fabsf(pos_error.z) > pos_thresh_vert_m;
+    const bool vel_vert_bad  = fabsf(vel_error.z) > vel_thresh_vert_ms;
 
     return pos_horiz_bad || vel_horiz_bad || pos_vert_bad || vel_vert_bad;
 }
 
-// Calculates max velocity change under trapezoidal or triangular acceleration profile (jerk-limited).
 float AP_Follow::calc_max_velocity_change(float accel_max, float jerk_max, float timeout_sec) const
 {
     const float t_jerk = accel_max / jerk_max;
     const float t_total_jerk = 2.0f * t_jerk;
 
     if (timeout_sec >= t_total_jerk) {
-        // time to ramp up, constant accel phase, and ramp down
         const float t_const = timeout_sec - t_total_jerk;
         const float delta_v_jerk = 0.5f * accel_max * t_jerk;
         const float delta_v_const = accel_max * t_const;
         return 2.0f * delta_v_jerk + delta_v_const;
     } else {
-        // timeout too short: pure triangle profile
         const float t_half = timeout_sec * 0.5f;
         return 0.5f * jerk_max * sq(t_half);
     }
 }
 
-// Decodes a GLOBAL_POSITION_INT MAVLink message to update the target’s position, velocity, and heading.
 bool AP_Follow::handle_global_position_int_message(const mavlink_message_t &msg)
 {
-    // decode GLOBAL_POSITION_INT message into packet struct
     mavlink_global_position_int_t packet;
     mavlink_msg_global_position_int_decode(&msg, &packet);
 
-    // ignore message if latitude and longitude are exactly zero (invalid GPS fix)
     if ((packet.lat == 0 && packet.lon == 0)) {
         return false;
     }
-
     if (_using_follow_target) {
-        // if we are using follow_target, ignore global_position_int messages
         return false;
     }
 
@@ -630,53 +944,42 @@ bool AP_Follow::handle_global_position_int_message(const mavlink_message_t &msg)
             break;
 #if APM_BUILD_TYPE(APM_BUILD_ArduPlane) || APM_BUILD_TYPE(APM_BUILD_ArduCopter)
         case Location::AltFrame::ABOVE_TERRAIN:
-            /// Altitude comes in as AMSL
             target_location.set_alt_cm(packet.alt * 0.1, Location::AltFrame::ABSOLUTE);
-            // convert the incoming altitude to terrain altitude, but fail if there is no terrain data available
             if (!target_location.change_alt_frame(Location::AltFrame::ABOVE_TERRAIN)) {
                 return false;
-            };
+            }
             break;
 #endif
         default:
-            // don't process the packet if the _alt_type is invalid
             return false;
     }
-    
-    // convert global location to local NED frame position
+
     Vector3p target_pos_neu_m;
     if (!target_location.get_vector_from_origin_NEU_m(target_pos_neu_m)) {
         return false;
     }
 
     if (packet.hdg <= 36000) {
-        // valid heading field available (in centi-degrees)
         _target_heading_deg = packet.hdg * 0.01f;
     } else if (_offset_type == AP_FOLLOW_OFFSET_TYPE_RELATIVE) {
-        // heading missing but relative offset mode requires heading -> reject
         return false;
     } else {
-        // no heading available: set heading rate to zero
         _target_heading_rate_degs = 0.0f;
     }
 
-    _target_pos_ned_m.xy() = target_pos_neu_m.xy(); 
+    _target_pos_ned_m.xy() = target_pos_neu_m.xy();
     _target_pos_ned_m.z = -target_pos_neu_m.z;
 
-    // decode target velocity components (cm/s converted to m/s)
-    _target_vel_ned_ms.x = packet.vx * 0.01f; // velocity north
-    _target_vel_ned_ms.y = packet.vy * 0.01f; // velocity east
-    _target_vel_ned_ms.z = packet.vz * 0.01f; // velocity down
+    _target_vel_ned_ms.x = packet.vx * 0.01f;
+    _target_vel_ned_ms.y = packet.vy * 0.01f;
+    _target_vel_ned_ms.z = packet.vz * 0.01f;
 
-    // target acceleration not available in GLOBAL_POSITION_INT
     _target_accel_ned_mss.zero();
 
-    // apply jitter-corrected timestamp to this update
     _last_location_update_ms = _jitter.correct_offboard_timestamp_msec(packet.time_boot_ms, AP_HAL::millis());
 
-    // if sysid not yet set, adopt sender’s sysid and enable automatic sysid tracking
-    if (_sysid == 0) {
-        _sysid.set(msg.sysid);
+    if (_sysid.get() == 0 && _runtime_sysid == 0) {
+        _runtime_sysid = msg.sysid;
         _sysid_used = 0;
         _estimate_valid = false;
         _automatic_sysid = true;
@@ -685,114 +988,88 @@ bool AP_Follow::handle_global_position_int_message(const mavlink_message_t &msg)
     return true;
 }
 
-// Decodes a FOLLOW_TARGET MAVLink message to update the target’s position, velocity, acceleration, and orientation.
 bool AP_Follow::handle_follow_target_message(const mavlink_message_t &msg)
 {
-    // decode FOLLOW_TARGET message into packet struct
     mavlink_follow_target_t packet;
     mavlink_msg_follow_target_decode(&msg, &packet);
 
-    // ignore message if latitude and longitude are exactly zero (invalid GPS fix)
     if ((packet.lat == 0 && packet.lon == 0)) {
         return false;
     }
-
-    // require that at least position is estimated (bit 0 of est_capabilities)
     if ((packet.est_capabilities & (1<<0)) == 0) {
         return false;
     }
 
-    // build Location object from latitude, longitude, and altitude (alt in meters)
     const Location target_location {
         packet.lat,
         packet.lon,
-        int32_t(packet.alt * 100),  // convert meters to centimeters
+        int32_t(packet.alt * 100),
         Location::AltFrame::ABSOLUTE
     };
 
-    // convert global location to local NED frame position
     Vector3p target_pos_neu_m;
     if (!target_location.get_vector_from_origin_NEU_m(target_pos_neu_m)) {
         return false;
     }
 
-    // adjust Z coordinate to NED frame (NEU altitude -> NED)
     Location origin;
     if (!AP::ahrs().get_origin(origin)) {
         return false;
     }
 
-    // decode attitude if available (bit 3 of est_capabilities)
     if (packet.est_capabilities & (1 << 3)) {
-        // reconstruct quaternion from packet
         Quaternion q{packet.attitude_q[0], packet.attitude_q[1], packet.attitude_q[2], packet.attitude_q[3]};
         float roll, pitch, yaw;
         q.to_euler(roll, pitch, yaw);
-
-        // store heading in degrees, wrapped 0–360
         _target_heading_deg = wrap_360(degrees(yaw));
 
-        // transform body rates (roll, pitch, yaw) to earth frame rates
         Matrix3f R;
         q.rotation_matrix(R);
         Vector3f omega_body = Vector3f{packet.rates[0], packet.rates[1], packet.rates[2]};
-        Vector3f omega_world = R * omega_body; // rotate rates into earth frame
-
-        // store heading rate (yaw rate in world frame) in degrees/sec
+        Vector3f omega_world = R * omega_body;
         _target_heading_rate_degs = degrees(omega_world.z);
     } else if (_offset_type == AP_FOLLOW_OFFSET_TYPE_RELATIVE) {
-        // if attitude unavailable and using relative frame, cannot compute — abort
         return false;
     } else {
-        // otherwise, default heading rate to zero
         _target_heading_rate_degs = 0.0f;
     }
 
     _target_pos_ned_m.xy() = target_pos_neu_m.xy();
     _target_pos_ned_m.z = -packet.alt + origin.alt * 0.01;
 
-    // decode velocity if available (bit 1 of est_capabilities)
     if (packet.est_capabilities & (1<<1)) {
-        _target_vel_ned_ms.x = packet.vel[0]; // velocity north
-        _target_vel_ned_ms.y = packet.vel[1]; // velocity east
-        _target_vel_ned_ms.z = packet.vel[2]; // velocity down
+        _target_vel_ned_ms.x = packet.vel[0];
+        _target_vel_ned_ms.y = packet.vel[1];
+        _target_vel_ned_ms.z = packet.vel[2];
     } else {
         _target_vel_ned_ms.zero();
     }
 
-    // decode acceleration if available (bit 2 of est_capabilities)
     if (packet.est_capabilities & (1 << 2)) {
-        _target_accel_ned_mss.x = packet.acc[0]; // acceleration north
-        _target_accel_ned_mss.y = packet.acc[1]; // acceleration east
-        _target_accel_ned_mss.z = packet.acc[2]; // acceleration down
+        _target_accel_ned_mss.x = packet.acc[0];
+        _target_accel_ned_mss.y = packet.acc[1];
+        _target_accel_ned_mss.z = packet.acc[2];
     } else {
         _target_accel_ned_mss.zero();
     }
 
-    // apply jitter-corrected timestamp to this update
     _last_location_update_ms = _jitter.correct_offboard_timestamp_msec(packet.timestamp, AP_HAL::millis());
 
-    // if sysid not yet assigned, adopt sender's sysid and enable automatic sysid tracking
-    if (_sysid == 0) {
-        _sysid.set(msg.sysid);
+    if (_sysid.get() == 0 && _runtime_sysid == 0) {
+        _runtime_sysid = msg.sysid;
         _automatic_sysid = true;
     }
 
-    // we are using follow_target: set sysid to sender's sysid
     _using_follow_target = true;
-
     return true;
 }
 
-
 //==============================================================================
-// Offset Initialization and Adjustment Functions
+// Offset Initialization and Adjustment
 //==============================================================================
 
-// Initializes the positional offsets from the target vehicle if not already set.
 void AP_Follow::init_offsets_if_required()
 {
-    // return immediately if offsets have already been set
     if (!_offset_m.get().is_zero()) {
         return;
     }
@@ -802,38 +1079,32 @@ void AP_Follow::init_offsets_if_required()
         return;
     }
 
-    // Check if the target is within the maximum distance
     Vector3p current_position_ned_m;
     if (!AP::ahrs().get_relative_position_NED_origin(current_position_ned_m)) {
         return;
     }
-    const Vector3f dist_vec_ned_m = (_target_pos_ned_m - current_position_ned_m).tofloat();
+    Vector3f dist_vec_ned_m = (_target_pos_ned_m - current_position_ned_m).tofloat();
+    // Do not capture the vertical offset: FOLL_OFS_Z=0 means same altitude as the leader.
+    // Without this, a drone that re-entered at a different altitude would stay stuck below the formation.
+    dist_vec_ned_m.z = 0.0f;
 
     if ((_offset_type == AP_FOLLOW_OFFSET_TYPE_RELATIVE)) {
-        // rotate offset into vehicle-relative frame based on heading
         _offset_m.set(rotate_vector(-dist_vec_ned_m, -degrees(_estimate_heading_rad)));
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Relative follow offset loaded");
     } else {
-        // initialize offset in NED frame (no heading rotation)
         _offset_m.set(-dist_vec_ned_m);
-
-        // ensure offset type is set to NED frame if initialized this way
         _offset_type.set(AP_FOLLOW_OFFSET_TYPE_NED);
         GCS_SEND_TEXT(MAV_SEVERITY_INFO, "N-E-D follow offset loaded");
     }
 }
 
-// Rotates a 3D vector clockwise by the specified angle (degrees).
 Vector3f AP_Follow::rotate_vector(const Vector3f &vec, float angle_deg) const
 {
-    // rotate roll, pitch input from north facing to vehicle's perspective
     Vector3f ret = vec;
     ret.xy().rotate(radians(angle_deg));
-
     return ret;
 }
 
-// Resets follow mode offsets to zero if they were automatically initialized.
 void AP_Follow::clear_offsets_if_required()
 {
     if (_offsets_were_zero) {
@@ -842,34 +1113,28 @@ void AP_Follow::clear_offsets_if_required()
     }
 }
 
-
 //==============================================================================
 // Distance and Bearing Management
 //==============================================================================
 
-// Resets the recorded distance and bearing to the target to zero.
 void AP_Follow::clear_dist_and_bearing_to_target()
 {
     _dist_to_target_m = 0.0f;
     _bearing_to_target_deg = 0.0f;
 }
 
-// Updates the recorded distance and bearing to the target to zero.
+
 void AP_Follow::update_dist_and_bearing_to_target()
 {
     Vector3p current_position_ned_m;
     if (!AP::ahrs().get_relative_position_NED_origin(current_position_ned_m)) {
-        // if unable to retrieve local position, clear distance/bearing info
         clear_dist_and_bearing_to_target();
     } else {
-        // convert vehicle position to NED meters (NEU -> NED and cm -> m)
-        current_position_ned_m.z = -current_position_ned_m.z; // NEU to NED
-        current_position_ned_m *= 0.01;  // convert cm to m
+        current_position_ned_m.z = -current_position_ned_m.z;
+        current_position_ned_m *= 0.01;
 
-        // calculate distance vectors to target, both with and without offsets
         const Vector3p ofs_dist_vec = _ofs_estimate_pos_ned_m - current_position_ned_m;
 
-        // record distance and bearing to target for reporting/logging
         if (ofs_dist_vec.xy().is_zero()) {
             clear_dist_and_bearing_to_target();
         } else {
@@ -879,16 +1144,329 @@ void AP_Follow::update_dist_and_bearing_to_target()
     }
 }
 
+//==============================================================================
+// Failover Helpers
+//==============================================================================
+
+// Returns true if the leader has stopped sending heartbeats beyond the configured timeout.
+// Returns false if no heartbeat has ever been received (system still starting up).
+bool AP_Follow::check_leader_heartbeat_timeout() const
+{
+    if (_last_leader_heartbeat_ms == 0) {
+        return false;
+    }
+    // Grace period after coming back online: wait 10s before triggering failover.
+    // The leader sends SWARM: LEADER=X when it detects this drone's heartbeat,
+    // which sets _failover_active=true and demotes us from STANDBY to FOLLOWER.
+    // Without this guard, a stale _last_leader_heartbeat_ms fires the timeout
+    // immediately if init() ran before handle_heartbeat() cleared it.
+    if (_came_online_ms != 0 && (AP_HAL::millis() - _came_online_ms) < CAME_ONLINE_WINDOW_MS) {
+        return false;
+    }
+    return (AP_HAL::millis() - _last_leader_heartbeat_ms) > (uint32_t)(_timeout * 1000.0f);
+}
+
+// Processes every incoming heartbeat for swarm state tracking.
+void AP_Follow::handle_heartbeat(const mavlink_message_t &msg)
+{
+    uint32_t now = AP_HAL::millis();
+
+    // Track last heartbeat from any drone — used to detect if WE were offline.
+    // A returning drone has a stale _last_any_heartbeat_ms; a continuously-online
+    // leader has a recent one (< 8s).
+    uint32_t last_any = _last_any_heartbeat_ms;
+    _last_any_heartbeat_ms = now;
+
+    // Detect re-entry after being offline (not initial startup where last_any==0).
+    // _came_online_ms blocks SWARM broadcasts for 8s so we receive the real leader's
+    // broadcast before potentially announcing ourselves as leader.
+    // was_offline: either ≥8s gap in heartbeats, OR last_any==0 while holding LEADER role.
+    // The second case occurs when a drone disarms (reset_last_heartbeat_ms() sets
+    // _last_any_heartbeat_ms=0) and then reconnects. Because last_any is 0, the first
+    // heartbeat after re-arm would not trigger the ≥8s check — but the drone may still
+    // hold _role==LEADER from before the disarm, which must be cleared immediately.
+    bool was_offline = (last_any != 0 && (now - last_any) >= RECONNECT_BLOCK_MS) ||
+                       (last_any == 0 && _role == DroneRole::LEADER);
+    if (was_offline) {
+        _came_online_ms = now;
+        // Reset leader heartbeat timestamp so check_leader_heartbeat_timeout() starts
+        // fresh. Without this, a stale pre-isolation timestamp causes the STANDBY drone
+        // to immediately assume leadership before it receives the SWARM broadcast.
+        _last_leader_heartbeat_ms = 0;
+        // An ex-leader that GENUINELY went offline (last_any==0, set by reset_last_heartbeat_ms
+        // on disarm) cannot know if it is still the leader — demote so the real leader's SWARM
+        // broadcast can correct it. Without this reset, the ex-leader broadcasts "SWARM: LEADER=me"
+        // after the 8s block expires, causing the real leader to demote itself.
+        // Do NOT demote a leader that was merely the sole survivor (last_any != 0 but stale):
+        // that drone was continuously running and IS still the rightful leader.
+        if (last_any == 0 && _role == DroneRole::LEADER) {
+            _role = DroneRole::FOLLOWER;
+        }
+        // Invalidate cached positions for all other drones — they moved while we were
+        // offline. Stale positions cause get_nearest_slot_index() to run on us with bad
+        // data while the existing follower (no fresh GPI for us yet) falls back to
+        // get_my_formation_index(). The two algorithms disagree → both drones target
+        // the same slot instead of being 180° apart. Clearing forces both to use
+        // get_my_formation_index() consistently until fresh GPI arrives (~250ms).
+        for (uint8_t i = 0; i < SWARM_MAX_DRONES; i++) {
+            if (i != (uint8_t)(mavlink_system.sysid - 1)) {
+                _drone_pos_valid[i] = false;
+            }
+        }
+    }
+    bool i_was_online = (last_any != 0 && (now - last_any) < RECONNECT_BLOCK_MS);
+
+    if (msg.sysid >= 1 && msg.sysid <= SWARM_MAX_DRONES) {
+        uint8_t idx = msg.sysid - 1;
+        uint32_t last = _drone_heartbeat_ms[idx];
+
+        // Store custom_mode for heartbeat-based leader detection
+        mavlink_heartbeat_t hb_pkt;
+        mavlink_msg_heartbeat_decode(&msg, &hb_pkt);
+        _drone_custom_mode[idx] = (uint8_t)(hb_pkt.custom_mode & 0xFF);
+
+        // If this drone's heartbeat was stale (it was offline), its cached position
+        // is stale too. Invalidate it so get_nearest_slot_index() falls back to
+        // get_my_formation_index() — the same algorithm the returning drone uses
+        // (which cleared ALL others' caches on reconnect). Both sides must use the
+        // same algorithm or they target the same slot instead of 180° apart.
+        if (last != 0 && (now - last) >= HEARTBEAT_TIMEOUT_MS) {
+            _drone_pos_valid[idx] = false;
+            _drone_reconnect_ms[idx] = now;
+        }
+
+        // Only send immediate SWARM broadcast if we were continuously online AND
+        // we haven't just come back from being offline (grace window).
+        bool recently_came_online = (_came_online_ms != 0 && (now - _came_online_ms) < RECONNECT_BLOCK_MS);
+        if (_role == DroneRole::LEADER && last != 0 && (now - last) > HEARTBEAT_TIMEOUT_MS &&
+            i_was_online && !recently_came_online) {
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SWARM: LEADER=%d", mavlink_system.sysid);
+            _last_leadership_broadcast_ms = now;
+        }
+
+        _drone_heartbeat_ms[idx] = now;
+    }
+
+    if (msg.sysid == runtime_leader()) {
+        _last_leader_heartbeat_ms = now;
+    }
+}
+
+void AP_Follow::update_alive_state()
+{
+    // Update own position from AHRS
+    uint8_t self = mavlink_system.sysid;
+    if (self >= 1 && self <= SWARM_MAX_DRONES) {
+        Location own_loc;
+        if (AP::ahrs().get_location(own_loc)) {
+            _drone_lat[self - 1] = own_loc.lat;
+            _drone_lon[self - 1] = own_loc.lng;
+            _drone_pos_valid[self - 1] = true;
+        }
+    }
+
+    uint32_t now = AP_HAL::millis();
+    uint8_t leader = runtime_leader();
+
+    // If leader is unknown (runtime_leader()==0, e.g. D4 reconnected but has not yet
+    // received the SWARM broadcast with the current leader), exclude all other drones
+    // from the count — avoids counting the real leader as a follower and going to the
+    // wrong position. count=1 → count=4 in get_circle_offset(), slot 0 = safe position.
+    if (leader == 0 && _role != DroneRole::LEADER) {
+        uint8_t s = mavlink_system.sysid;
+        if (s >= 1 && s <= SWARM_MAX_DRONES) {
+            _alive_count = 1;
+            _alive_ids_mask = (1 << (s - 1));
+        }
+        return;
+    }
+
+    uint8_t count = 0;
+    uint8_t mask = 0;
+
+    // If I am the LEADER and failover is inactive, count includes ALL alive drones
+    // (including the leader itself, counted separately below)
+    bool is_leader_reset = (leader == mavlink_system.sysid && !_failover_active);
+
+    for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
+        if (!is_leader_reset && id == leader) continue;
+
+        // Ghost avoidance: exclude the dead leader for HEARTBEAT_TIMEOUT_MS after failover.
+        // After this window, normal heartbeat timeout handles it.
+        // This allows the dead leader to rejoin the formation when it returns.
+        bool ghost_window_active = _failover_active && _dead_leader_sysid != 0 &&
+            (now - _failover_start_ms) < HEARTBEAT_TIMEOUT_MS;
+        if (ghost_window_active && id == _dead_leader_sysid) {
+            continue;
+        }
+        
+        if (id == mavlink_system.sysid) {
+            count++;
+            mask |= (1 << (id - 1));
+            continue;
+        }
+        
+        if (_drone_heartbeat_ms[id - 1] == 0) continue;
+        if ((now - _drone_heartbeat_ms[id - 1]) > HEARTBEAT_TIMEOUT_MS) continue;
+
+        // Only count drones that have a valid (airborne) position.
+        // A reconnecting drone has its position blocked until it rises above 3m.
+        // Without this guard the formation count increases immediately on heartbeat,
+        // forcing all existing drones to new rank-based slots before the newcomer
+        // is even in the air — which looks like they're "going toward" it.
+        if (!_drone_pos_valid[id - 1]) continue;
+
+        count++;
+        mask |= (1 << (id - 1));
+    }
+    
+    // When the leader is resetting, it was not excluded from the loop above —
+    // followers were already counted. Now add the leader to the mask.
+    if (is_leader_reset) {
+        mask |= (1 << (leader - 1));
+        // count remains the number of followers, not including the leader
+    }
+
+    // Isolation detection for the LEADER: checks whether other drones' heartbeats
+    // stopped simultaneously (isolation = iptables/network) or gradually (natural death).
+    // Does not use 'count' because with is_leader_reset=true the leader counts itself,
+    // keeping count>=1 and never triggering count==0.
+    // Instead, examines _drone_heartbeat_ms[] directly for all OTHER drones.
+    if (_role == DroneRole::LEADER) {
+        bool any_other_alive = false;
+        uint32_t min_hb = UINT32_MAX, max_hb = 0;
+        uint8_t n_stale = 0;
+        for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
+            if (id == mavlink_system.sysid) continue;
+            // For failover leaders: exclude the previous leader from the calculation.
+            // The previous leader died — that is natural succession, not isolation.
+            // Only the true followers count for real isolation detection.
+            if (_became_leader_ms != 0 && id == _prev_leader_sysid) continue;
+            uint32_t hb = _drone_heartbeat_ms[id - 1];
+            if (hb == 0) continue;
+            if ((now - hb) <= HEARTBEAT_TIMEOUT_MS) {
+                any_other_alive = true;
+                break;
+            }
+            // Recently stale (within ISOLATION_STALE_MS) — include in spread calculation
+            if ((now - hb) < ISOLATION_STALE_MS) {
+                if (hb < min_hb) min_hb = hb;
+                if (hb > max_hb) max_hb = hb;
+                n_stale++;
+            }
+        }
+        if (any_other_alive) {
+            _isolation_suspected = false;
+        } else if (n_stale >= 2) {
+            // n≥2: spread < ISOLATION_SPREAD_MS → stopped simultaneously → real isolation.
+            //       spread ≥ ISOLATION_SPREAD_MS → stopped gradually → natural death → stay in GUIDED.
+            _isolation_suspected = (max_hb - min_hb) < ISOLATION_SPREAD_MS;
+        } else if (n_stale == 1) {
+            // With 1 stale drone it is impossible to distinguish natural death from isolation.
+            // GCS failsafe (FS_GCS_ENABLE) handles real isolation — no RTL here.
+            _isolation_suspected = false;
+        }
+        // n_stale == 0: no other drone ever known — keep current value.
+    }
+
+    if (count != _alive_count || mask != _alive_ids_mask) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: alive=%d mask=0x%02x leader=%d failover=%d",
+                      count, mask, leader, _failover_active);
+        // Follower died → transit altitude starts immediately when formation shrinks.
+        if (_role != DroneRole::LEADER && _alive_count > 0 && count < _alive_count) {
+            _follow_entry_ms = now;  // transit altitude starts immediately when formation shrinks
+        }
+    }
+    _alive_count = count;
+    _alive_ids_mask = mask;
+
+    if (_role != DroneRole::LEADER) {
+        // Decentralised auto-STANDBY: each drone independently determines its role
+        // from local heartbeats only — no bridge dependency.
+        // Rule: highest-priority alive non-leader drone is always STANDBY.
+        uint8_t expected_standby = 0;
+        for (uint8_t i = 0; i < SWARM_MAX_DRONES; i++) {
+            uint8_t id = STANDBY_PRIORITY[i];
+            if (id == leader) continue;
+            if (id == mavlink_system.sysid) {
+                expected_standby = id;
+                break;
+            }
+            if (_drone_heartbeat_ms[id - 1] != 0 &&
+                (now - _drone_heartbeat_ms[id - 1]) < HEARTBEAT_TIMEOUT_MS) {
+                expected_standby = id;
+                break;
+            }
+        }
+
+        if (expected_standby == mavlink_system.sysid && _role != DroneRole::STANDBY) {
+            _role = DroneRole::STANDBY;
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: STANDBY (highest priority alive, SYSID=%d)",
+                          mavlink_system.sysid);
+        } else if (expected_standby != mavlink_system.sysid && _role == DroneRole::STANDBY) {
+            _role = DroneRole::FOLLOWER;
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Follow: demoted to FOLLOWER (D%d has priority)",
+                          expected_standby);
+        }
+    }
+
+    // Heartbeat-based leader detection for drones that have lost track of their leader
+    // after a failover. Only fires when _failover_active=true (a SWARM/FAILOVER broadcast
+    // was received), meaning the FOLL_SYSID leader is no longer valid and we need to
+    // track a new runtime leader. On fresh start or post-disarm reset with no failover
+    // history, followers simply wait for the FOLL_SYSID leader — no dynamic scanning.
+    // This prevents circular leader assignment (D1→D2, D2→D1) when drones restart
+    // sequentially and the configured leader hasn't reconnected yet.
+    if (_role != DroneRole::LEADER) {
+        uint8_t cur_leader = runtime_leader();
+        bool can_do_discovery = _failover_active;
+        bool leader_truly_unknown = can_do_discovery && (
+            (cur_leader == 0) ||
+            (cur_leader <= SWARM_MAX_DRONES && (
+                _drone_heartbeat_ms[cur_leader - 1] == 0 ||
+                _drone_custom_mode[cur_leader - 1] == CUSTOM_MODE_RTL ||
+                _drone_custom_mode[cur_leader - 1] == CUSTOM_MODE_LAND
+            )));
+        if (leader_truly_unknown) {
+            for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
+                if (id == mavlink_system.sysid) continue;
+                if (_drone_heartbeat_ms[id - 1] == 0) continue;
+                if ((now - _drone_heartbeat_ms[id - 1]) > HEARTBEAT_TIMEOUT_MS) continue;
+                if (_drone_custom_mode[id - 1] == CUSTOM_MODE_GUIDED) {
+                    if (_runtime_sysid != id) {
+                        _runtime_sysid = id;
+                        _sysid_used = 0;
+                        _estimate_valid = false;
+                        _failover_active = true;
+                        if (!_in_follow_mode) {
+                            _wants_follow_mode = true;
+                        }
+                        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                            "Follow: leader D%d (heartbeat)", id);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// Broadcasts a leadership change via STATUSTEXT.
+// The Python bridge detects "FAILOVER: LEADER=X STANDBY=Y" and relays
+// NAMED_VALUE_INT "NEW_LEADER" and "NEW_STANDBY" to all followers.
+void AP_Follow::broadcast_leadership_change(uint8_t new_leader, uint8_t new_standby)
+{
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+        "FAILOVER: LEADER=%d STANDBY=%d", new_leader, new_standby);
+}
 
 //==============================================================================
 // Logging
 //==============================================================================
 
-// Writes a diagnostic onboard log message containing target and vehicle tracking data for Follow mode.
 #if HAL_LOGGING_ENABLED
 void AP_Follow::Log_Write_FOLL()
 {
-    // retrieve latest estimated location and velocity
     Location loc_estimate{};
     Vector3f vel_estimate;
     UNUSED_RESULT(get_target_location_and_velocity(loc_estimate, vel_estimate));
@@ -896,25 +1474,11 @@ void AP_Follow::Log_Write_FOLL()
     Location target_location;
     UNUSED_RESULT(AP::ahrs().get_location_from_origin_offset_NED(target_location, _target_pos_ned_m));
 
-    // log the lead target's reported position and vehicle's estimated position
-    // @LoggerMessage: FOLL
-    // @Description: Follow library diagnostic data
-    // @Field: TimeUS: Time since system startup (microseconds)
-    // @Field: Lat: Target latitude (degrees * 1E7)
-    // @Field: Lon: Target longitude (degrees * 1E7)
-    // @Field: Alt: Target absolute altitude (centimeters)
-    // @Field: VelN: Target velocity, North (m/s)
-    // @Field: VelE: Target velocity, East (m/s)
-    // @Field: VelD: Target velocity, Down (m/s)
-    // @Field: LatE: Vehicle estimated latitude (degrees * 1E7)
-    // @Field: LonE: Vehicle estimated longitude (degrees * 1E7)
-    // @Field: AltE: Vehicle estimated altitude (centimeters)
-    // @Field: FrmE: Vehicle estimated altitude Frame
     AP::logger().WriteStreaming("FOLL",
-                                "TimeUS,Lat,Lon,Alt,VelN,VelE,VelD,LatE,LonE,AltE,FrmE",  // labels
-                                "sDUmnnnDUm-",    // units
-                                "F--B000--B-",    // mults
-                                "QLLifffLLib",    // fmt
+                                "TimeUS,Lat,Lon,Alt,VelN,VelE,VelD,LatE,LonE,AltE,FrmE",
+                                "sDUmnnnDUm-",
+                                "F--B000--B-",
+                                "QLLifffLLib",
                                 AP_HAL::micros64(),
                                 target_location.lat,
                                 target_location.lng,
@@ -925,25 +1489,21 @@ void AP_Follow::Log_Write_FOLL()
                                 loc_estimate.lat,
                                 loc_estimate.lng,
                                 loc_estimate.alt,
-                                loc_estimate.get_alt_frame()
-                                );
+                                loc_estimate.get_alt_frame());
 }
-#endif  // HAL_LOGGING_ENABLED
-
+#endif
 
 //==============================================================================
 // Accessors and Helpers
 //==============================================================================
 
-// Returns true if following is enabled and a recent target update has been received.
 bool AP_Follow::have_target(void) const
 {
     if (!_enabled) {
         return false;
     }
-
-    // check for timeout
-    if ((_last_location_update_ms == 0) || ((AP_HAL::millis() - _last_location_update_ms) > (uint32_t)(_timeout * 1000.0f))) {
+    if ((_last_location_update_ms == 0) ||
+        ((AP_HAL::millis() - _last_location_update_ms) > (uint32_t)(_timeout * 1000.0f))) {
         return false;
     }
     return true;
@@ -953,7 +1513,6 @@ bool AP_Follow::have_target(void) const
 // AP_Follow Accessor
 //==============================================================================
 
-// Accessor for the AP_Follow singleton instance.
 namespace AP {
     AP_Follow &follow()
     {
@@ -961,4 +1520,4 @@ namespace AP {
     }
 }
 
-#endif  // AP_FOLLOW_ENABLED
+#endif // AP_FOLLOW_ENABLED

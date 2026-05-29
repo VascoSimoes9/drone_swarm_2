@@ -491,6 +491,7 @@ private:
     // --------------
     // arm_time_ms - Records when vehicle was armed. Will be Zero if we are disarmed.
     uint32_t arm_time_ms;
+    bool _prev_armed;  // previous armed state, used by update_swarm_state()
 
     // Camera
 #if AP_CAMERA_ENABLED
@@ -849,6 +850,7 @@ private:
 
     // inertia.cpp
     void read_inertia();
+    void update_swarm_state();
 
     // landing_detector.cpp
     void update_land_and_crash_detectors();
