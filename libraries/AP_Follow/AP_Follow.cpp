@@ -61,6 +61,9 @@ extern const AP_HAL::HAL& hal;
 
 AP_Follow *AP_Follow::_singleton;
 
+// Out-of-class definition required for ODR-use of static constexpr array (C++14)
+constexpr uint8_t AP_Follow::STANDBY_PRIORITY[AP_Follow::SWARM_MAX_DRONES];
+
 const AP_Param::GroupInfo AP_Follow::var_info[] = {
 
     AP_GROUPINFO_FLAGS("_ENABLE", 1, AP_Follow, _enabled, 0, AP_PARAM_FLAG_ENABLE),
@@ -125,6 +128,27 @@ AP_Follow::AP_Follow() :
     memset(_drone_reconnect_ms,  0, sizeof(_drone_reconnect_ms));
     memset(_drone_custom_mode,   0, sizeof(_drone_custom_mode));
     _follow_entry_ms = 0;
+    _grace_duration_ms = RECONNECT_BLOCK_MS;
+    _merge_block_ms = 0;
+    _merge_regroup_ms = 0;
+    memset(_group_seen_count,  0, sizeof(_group_seen_count));
+    memset(_group_seen_leader, 0, sizeof(_group_seen_leader));
+    memset(_group_seen_ms,     0, sizeof(_group_seen_ms));
+
+    // Split/Merge state
+    _my_group_id = 0;
+    _split_active = false;
+    memset(_drone_group,   0, sizeof(_drone_group));
+    memset(_group_leader,  0, sizeof(_group_leader));
+    memset(_group_standby, 0, sizeof(_group_standby));
+    _split_sep_phase          = 0;
+    _split_sep_start_ms       = 0;
+    _split_sep_origin_north_m = 0.0f;
+    _split_sep_origin_east_m  = 0.0f;
+    _split_sep_origin_up_m    = 0.0f;
+    _split_sep_origin_set     = false;
+    _split_b_hover_ned_d      = 0.0f;
+    _split_b_hover_set        = false;
 }
 
 //==============================================================================
@@ -338,11 +362,11 @@ uint8_t AP_Follow::find_next_standby(uint8_t new_leader_sysid, uint8_t dead_lead
         uint8_t id = priority[i];
         if (id == new_leader_sysid) continue;
         if (id == mavlink_system.sysid) continue;
-        // Explicitly exclude the just-failed leader — its heartbeat may be only ~3s old
-        // (failover threshold < HEARTBEAT_TIMEOUT_MS), so alive_state hasn't dropped it yet.
         if (dead_leader_sysid != 0 && id == dead_leader_sysid) continue;
         if (_drone_heartbeat_ms[id - 1] == 0) continue;
         if ((now - _drone_heartbeat_ms[id - 1]) > HEARTBEAT_TIMEOUT_MS) continue;
+        // When split is active, only consider drones in the same group
+        if (!is_same_group(id)) continue;
         return id;
     }
     return 0;
@@ -375,7 +399,12 @@ void AP_Follow::update_estimates()
         if (was_online && !recently_came_online &&
             now_ms - _last_leadership_broadcast_ms > LEADERSHIP_BROADCAST_MS) {
             _last_leadership_broadcast_ms = now_ms;
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SWARM: LEADER=%d", mavlink_system.sysid);
+            if (_split_active && _my_group_id >= 1 && _my_group_id <= 2) {
+                GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SWARM: LEADER=%d GROUP=%d COUNT=%d",
+                    mavlink_system.sysid, _my_group_id, _alive_count);
+            } else {
+                GCS_SEND_TEXT(MAV_SEVERITY_INFO, "SWARM: LEADER=%d", mavlink_system.sysid);
+            }
         }
     }
 
@@ -498,7 +527,7 @@ bool AP_Follow::get_ofs_pos_vel_accel_NED_m(Vector3p &pos_ofs_ned_m, Vector3f &v
     // Hover for 8s after leader failover (RECONNECT_BLOCK_MS).
     // Gives the dead leader time to leave the area before followers converge.
     const uint32_t now_ofs = AP_HAL::millis();
-    if (_failover_grace_ms != 0 && (now_ofs - _failover_grace_ms) < RECONNECT_BLOCK_MS) {
+    if (_failover_grace_ms != 0 && (now_ofs - _failover_grace_ms) < _grace_duration_ms) {
         return false;
     }
 
@@ -526,9 +555,11 @@ bool AP_Follow::get_ofs_pos_vel_accel_NED_m(Vector3p &pos_ofs_ned_m, Vector3f &v
 
     // Transit altitude: while moving to the slot after entering FOLLOW mode, fly
     // 1m below the formation altitude to pass under existing drones safely.
-    // Active for 60s after FOLLOW mode entry.
-    // Beyond 2m from slot: full 1m below. Within 0.5m: normal altitude. Linear blend in between.
-    if (_follow_entry_ms != 0 && (AP_HAL::millis() - _follow_entry_ms) < 60000U) {
+    //
+    // CORREÇÃO DEFINITIVA: A aproximação por baixo (z_offset) SÓ é permitida se a 
+    // formação global AINDA NÃO tiver sido estabelecida (ou seja, apenas no Fresh Start).
+    // Se !_formation_established for falso (o enxame já voa), esta lógica é completamente ignorada.
+    if (!_formation_established && !_split_active && !_failover_active && _follow_entry_ms != 0 && (AP_HAL::millis() - _follow_entry_ms) < 60000U) {
         Vector3p my_pos_ned_m;
         if (AP::ahrs().get_relative_position_NED_origin(my_pos_ned_m)) {
             const float h_dist_m = (pos_ofs_ned_m.xy() - my_pos_ned_m.xy()).tofloat().length();
@@ -541,7 +572,7 @@ bool AP_Follow::get_ofs_pos_vel_accel_NED_m(Vector3p &pos_ofs_ned_m, Vector3f &v
                 z_offset = (h_dist_m - near_m) / (far_m - near_m);
             }
             if (z_offset > 0.05f) {
-                pos_ofs_ned_m.z += (postype_t)z_offset;  // NED +Z = down: 1m below formation altitude during transit
+                pos_ofs_ned_m.z += (postype_t)z_offset;  // NED +Z = down
                 vel_ofs_ned_ms.z   = 0.0f;
                 accel_ofs_ned_mss.z = 0.0f;
             }
@@ -715,8 +746,63 @@ void AP_Follow::handle_msg(const mavlink_message_t &msg)
 
         // Periodic leader broadcast ("SWARM: LEADER=X") — a returning drone
         // updates the current leader without needing the bridge.
+        // Parse GROUP and COUNT for auto-assignment of drones that missed the split
+        {
+            uint8_t bc_leader = 0, bc_group = 0, bc_count = 0;
+            if (sscanf(pkt.text, "SWARM: LEADER=%hhu GROUP=%hhu COUNT=%hhu",
+                       &bc_leader, &bc_group, &bc_count) == 3) {
+                if (bc_group >= 1 && bc_group <= 2) {
+                    uint8_t idx = bc_group - 1;
+                    _group_seen_leader[idx] = bc_leader;
+                    _group_seen_count[idx]  = bc_count;
+                    _group_seen_ms[idx]     = AP_HAL::millis();
+                }
+                // Auto-assign: drone has no group and a split is active.
+                // Blocked for 5s after merge — prevents stale GROUP= broadcasts from the
+                // previous split leader re-activating _split_active on ex-group-B followers
+                // whose _my_group_id was just cleared to 0 by handle_merge_command().
+                bool merge_blocking_assign = (_merge_block_ms != 0 &&
+                    (AP_HAL::millis() - _merge_block_ms) < 5000);
+                if (!merge_blocking_assign && _my_group_id == 0 && mavlink_system.sysid != bc_leader) {
+                    uint32_t now_auto = AP_HAL::millis();
+                    bool have_a = (_group_seen_ms[0] != 0 && (now_auto - _group_seen_ms[0]) < 6000);
+                    bool have_b = (_group_seen_ms[1] != 0 && (now_auto - _group_seen_ms[1]) < 6000);
+                    // Only assign once we've heard from at least one group (or both)
+                    if (have_a || have_b) {
+                        uint8_t chosen_group = 0;
+                        if (have_a && have_b) {
+                            // Join the group with fewer drones; tie → group A
+                            chosen_group = (_group_seen_count[1] < _group_seen_count[0]) ? 2 : 1;
+                        } else if (have_a) {
+                            chosen_group = 1;
+                        } else {
+                            chosen_group = 2;
+                        }
+                        _my_group_id   = chosen_group;
+                        _split_active  = true;
+                        _runtime_sysid = _group_seen_leader[chosen_group - 1];
+                        _sysid_used    = 0;
+                        _estimate_valid = false;
+                        _failover_active = true;
+                        _formation_established = false;
+                        _grace_duration_ms = RECONNECT_BLOCK_MS;
+                        _failover_grace_ms = AP_HAL::millis();
+                        _follow_entry_ms   = AP_HAL::millis() + RECONNECT_BLOCK_MS;
+                        _came_online_ms    = AP_HAL::millis();
+                        _wants_follow_mode = true;
+                        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                            "Split: D%d auto-joined group %d (leader=%d)",
+                            mavlink_system.sysid, chosen_group, _runtime_sysid);
+                    }
+                }
+            }
+        }
+
         uint8_t swarm_leader = 0;
-        if (sscanf(pkt.text, "SWARM: LEADER=%hhu", &swarm_leader) == 1) {
+        // Ignore SWARM: LEADER from other groups during split, and for 5s after merge
+        bool leader_blocked = (_split_active && !is_same_group(msg.sysid)) ||
+                              (_merge_block_ms != 0 && (AP_HAL::millis() - _merge_block_ms) < 5000);
+        if (!leader_blocked && sscanf(pkt.text, "SWARM: LEADER=%hhu", &swarm_leader) == 1) {
             // Update whenever we're not already in FOLLOW mode tracking this leader.
             // Key case: D4 (ex-leader) comes back in GUIDED mode. Its _runtime_sysid
             // may already equal swarm_leader (auto-detected before dying), so checking
@@ -744,6 +830,17 @@ void AP_Follow::handle_msg(const mavlink_message_t &msg)
                 }
             }
         }
+
+        // SWARM: SPLIT A=l1,s1,f1 B=l2,s2,f2
+        if (strncmp(pkt.text, "SWARM: SPLIT", 12) == 0) {
+            handle_split_command(pkt.text);
+        }
+
+        // SWARM: MERGE LEADER=X
+        if (strncmp(pkt.text, "SWARM: MERGE", 12) == 0) {
+            handle_merge_command(pkt.text);
+        }
+
         return;
     }
 
@@ -921,6 +1018,9 @@ float AP_Follow::calc_max_velocity_change(float accel_max, float jerk_max, float
 
 bool AP_Follow::handle_global_position_int_message(const mavlink_message_t &msg)
 {
+    // When split is active, ignore position updates from drones in other groups
+    if (!is_same_group(msg.sysid)) return false;
+
     mavlink_global_position_int_t packet;
     mavlink_msg_global_position_int_decode(&msg, &packet);
 
@@ -1217,6 +1317,9 @@ void AP_Follow::handle_heartbeat(const mavlink_message_t &msg)
     bool i_was_online = (last_any != 0 && (now - last_any) < RECONNECT_BLOCK_MS);
 
     if (msg.sysid >= 1 && msg.sysid <= SWARM_MAX_DRONES) {
+        // When split is active, ignore heartbeats from drones in other groups
+        if (!is_same_group(msg.sysid)) return;
+
         uint8_t idx = msg.sysid - 1;
         uint32_t last = _drone_heartbeat_ms[idx];
 
@@ -1427,11 +1530,15 @@ void AP_Follow::update_alive_state()
                 _drone_custom_mode[cur_leader - 1] == CUSTOM_MODE_RTL ||
                 _drone_custom_mode[cur_leader - 1] == CUSTOM_MODE_LAND
             )));
-        if (leader_truly_unknown) {
+        // Block heartbeat-based leader detection for 5s after merge to avoid
+        // electing D5 (still showing GUIDED in stale heartbeat) as leader
+        bool merge_blocking = (_merge_block_ms != 0 && (now - _merge_block_ms) < 5000);
+        if (leader_truly_unknown && !merge_blocking) {
             for (uint8_t id = 1; id <= SWARM_MAX_DRONES; id++) {
                 if (id == mavlink_system.sysid) continue;
                 if (_drone_heartbeat_ms[id - 1] == 0) continue;
                 if ((now - _drone_heartbeat_ms[id - 1]) > HEARTBEAT_TIMEOUT_MS) continue;
+                if (!is_same_group(id)) continue;
                 if (_drone_custom_mode[id - 1] == CUSTOM_MODE_GUIDED) {
                     if (_runtime_sysid != id) {
                         _runtime_sysid = id;
@@ -1507,6 +1614,238 @@ bool AP_Follow::have_target(void) const
         return false;
     }
     return true;
+}
+
+//==============================================================================
+// Split / Merge
+//==============================================================================
+
+// Parses "SWARM: SPLIT A=l1,s1,f1[,...] B=l2,s2,f2[,...]"
+// First sysid of each group = leader, second = standby, rest = followers.
+void AP_Follow::handle_split_command(const char *text)
+{
+    uint8_t a[SWARM_MAX_DRONES], b[SWARM_MAX_DRONES];
+    uint8_t na = 0, nb = 0;
+
+    const char *pa = strstr(text, "A=");
+    const char *pb = strstr(text, "B=");
+    if (!pa || !pb) return;
+
+    // parse group A
+    pa += 2;
+    while (*pa && *pa != ' ' && na < SWARM_MAX_DRONES) {
+        a[na++] = (uint8_t)atoi(pa);
+        while (*pa && *pa != ',' && *pa != ' ') pa++;
+        if (*pa == ',') pa++;
+    }
+
+    // parse group B
+    pb += 2;
+    while (*pb && *pb != ' ' && nb < SWARM_MAX_DRONES) {
+        b[nb++] = (uint8_t)atoi(pb);
+        while (*pb && *pb != ',' && *pb != ' ') pb++;
+        if (*pb == ',') pb++;
+    }
+
+    if (na < 2 || nb < 2) return;
+
+    // assign groups
+    memset(_drone_group, 0, sizeof(_drone_group));
+    for (uint8_t i = 0; i < na; i++) {
+        if (a[i] >= 1 && a[i] <= SWARM_MAX_DRONES) _drone_group[a[i]-1] = 1;
+    }
+    for (uint8_t i = 0; i < nb; i++) {
+        if (b[i] >= 1 && b[i] <= SWARM_MAX_DRONES) _drone_group[b[i]-1] = 2;
+    }
+
+    _group_leader[0]  = a[0];
+    _group_standby[0] = a[1];
+    _group_leader[1]  = b[0];
+    _group_standby[1] = b[1];
+
+    // set this drone's group — use mavlink_system.sysid as fallback when _my_sysid not yet set (GUIDED mode)
+    uint8_t effective_sysid = (_my_sysid >= 1) ? _my_sysid : mavlink_system.sysid;
+    if (effective_sysid >= 1 && effective_sysid <= SWARM_MAX_DRONES) {
+        _my_group_id = _drone_group[effective_sysid - 1];
+    }
+
+    _split_active = true;
+
+    // Clear heartbeat timestamps for drones in other groups so _alive_count
+    // is immediately correct instead of waiting for HEARTBEAT_TIMEOUT_MS (~5s)
+    for (uint8_t i = 0; i < SWARM_MAX_DRONES; i++) {
+        uint8_t sysid = i + 1;
+        if (!is_same_group(sysid)) {
+            _drone_heartbeat_ms[i] = 0;
+            _drone_pos_valid[i]    = false;
+        }
+    }
+
+    // Update runtime leader to this drone's group leader and set hover grace
+    // Update runtime leader to this drone's group leader and set hover grace
+    // Update runtime leader to this drone's group leader and set hover grace
+    if (_my_group_id >= 1 && _my_group_id <= 2) {
+        uint8_t my_leader = _group_leader[_my_group_id - 1];
+        if (my_leader != mavlink_system.sysid) {
+            _runtime_sysid = my_leader;
+            _sysid_used = 0;
+            _estimate_valid = false;
+            _failover_active = true;
+            _formation_established = false;
+            // Reset any previous LEADER role — a previous merge leader (e.g. D4) that is
+            // now a follower in this split must not keep broadcasting SWARM: LEADER=<self>.
+            _role = DroneRole::FOLLOWER;
+            _is_new_leader = false;
+            _grace_duration_ms = (_my_group_id == 2) ? SPLIT_GRACE_B_MS : SPLIT_GRACE_A_MS;
+            _failover_grace_ms = AP_HAL::millis();
+            _follow_entry_ms   = AP_HAL::millis() + _grace_duration_ms;
+            _wants_follow_mode = true;
+            
+            // All non-leaders follow at the same altitude as their group leader (z=0).
+            // Group B altitude separation comes from the B leader's separation maneuver (descends 1m).
+            Vector3f ofs = _offset_m.get();
+            ofs.z = 0.0f;
+            _offset_m.set(ofs);
+            _offsets_were_zero = false;
+        }
+    } else if (_my_group_id == 0) {
+        // This drone is not assigned to any group — should not happen but handle gracefully
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Split: D%d not assigned to any group", mavlink_system.sysid);
+    }
+
+    // Reset Group B grace descent so it re-captures altitude on next run() call
+    _split_b_hover_set = false;
+
+    // Group A leader: if in FOLLOW mode, switch to GUIDED
+    if (_my_group_id == 1 && effective_sysid == _group_leader[0]) {
+        _role          = DroneRole::LEADER;
+        _is_new_leader = true;
+        _runtime_sysid = 0;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Split: A leader D%d → GUIDED", mavlink_system.sysid);
+    }
+
+    // New group B leader: start separation maneuver.
+    // _wants_follow_mode ensures the switch to FOLLOW mode even if this drone is
+    // currently in GUIDED mode (e.g. it was the original swarm leader).
+    if (_my_group_id == 2 && effective_sysid == _group_leader[1]) {
+        _split_sep_phase      = 1;
+        _split_sep_start_ms   = AP_HAL::millis();
+        _split_sep_origin_set = false;  // mode_follow will set origin on first run
+        _wants_follow_mode    = true;   // enter FOLLOW mode to execute the maneuver
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Split: B leader — starting separation");
+    }
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+        "Swarm: split active — I am in group %d", _my_group_id);
+}
+
+void AP_Follow::handle_merge_command(const char *text)
+{
+    // Parse "SWARM: MERGE LEADER=X"
+    uint8_t global_leader = 0;
+    const char *p = strstr(text, "LEADER=");
+    if (p) {
+        global_leader = (uint8_t)atoi(p + 7);
+    }
+    if (global_leader == 0) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Swarm: merge ignored — no LEADER specified");
+        return;
+    }
+
+    // Capture group state BEFORE clearing — needed to decide if merge leader must ascend
+    uint8_t pre_merge_sysid = (_my_sysid >= 1) ? _my_sysid : mavlink_system.sysid;
+    bool was_group_b_leader = (_split_active &&
+                               _my_group_id == 2 &&
+                               pre_merge_sysid == global_leader);
+
+    _split_active = false;
+    _my_group_id  = 0;
+    memset(_drone_group,   0, sizeof(_drone_group));
+    memset(_group_leader,  0, sizeof(_group_leader));
+    memset(_group_standby, 0, sizeof(_group_standby));
+    // Clear auto-assignment cache so stale group broadcasts from the previous
+    // split cannot auto-assign drones if a new split arrives within 6s of merge.
+    memset(_group_seen_count,  0, sizeof(_group_seen_count));
+    memset(_group_seen_leader, 0, sizeof(_group_seen_leader));
+    memset(_group_seen_ms,     0, sizeof(_group_seen_ms));
+
+    // Reset separation maneuver state
+
+    
+    _split_sep_phase = 0;
+    _split_sep_origin_set = false;
+    _split_b_hover_set = false;
+    _split_b_hover_ned_d = 0.0f;
+
+    // FORCE RESET DO OFFSET VERTICAL
+    // Quando voltamos ao enxame único, todos os drones devem voar à mesma altitude base do líder (10m)
+    Vector3f ofs = _offset_m.get();
+    ofs.z = 0.0f; // NED: 0.0f limpa o desvio de 1m e força o retorno à altitude original
+    _offset_m.set(ofs);
+    _offsets_were_zero = true; // Permite que o sistema reinicialize os offsets padrão se necessário
+
+    // All non-leaders switch back to FOLLOW mode targeting the global leader
+    if (global_leader != 0 && mavlink_system.sysid != global_leader) {
+        _runtime_sysid   = global_leader;
+        _sysid_used      = 0;
+        _estimate_valid  = false;
+        _failover_active = true;
+        _formation_established = false;
+        _role            = DroneRole::FOLLOWER;
+        _is_new_leader   = false;
+        _wants_follow_mode = true;
+        _failover_grace_ms  = AP_HAL::millis();
+        _grace_duration_ms  = RECONNECT_BLOCK_MS;
+        _follow_entry_ms    = AP_HAL::millis() + RECONNECT_BLOCK_MS;
+        // Grace window prevents "no leader 10s → RTL" before position updates arrive
+        _came_online_ms  = AP_HAL::millis();
+        // Suppress transit altitude during regroup: all drones reform simultaneously,
+        // so there is no existing formation to fly under — target altitude directly.
+        _merge_regroup_ms = AP_HAL::millis();
+    }
+
+    // If this drone is the merge leader, promote to LEADER role so it broadcasts and switches to GUIDED
+    uint8_t effective_sysid = (_my_sysid >= 1) ? _my_sysid : mavlink_system.sysid;
+    if (global_leader != 0 && effective_sysid == global_leader) {
+        _role          = DroneRole::LEADER;
+        _runtime_sysid = 0;  // leader doesn't follow anyone
+        if (was_group_b_leader) {
+            // Group B drones fly 1m below formation altitude (9m). Before assuming
+            // leadership they must ascend to 10m so all followers converge correctly.
+            // Phase 3 = merge ascent maneuver; handled in mode_follow.cpp::run().
+            _split_sep_phase    = 3;
+            _split_sep_start_ms = AP_HAL::millis();
+            _split_sep_origin_set = false;  // mode_follow captures origin on first run
+            _wants_follow_mode  = true;     // switch from GUIDED → FOLLOW to execute maneuver
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                "Merge: D%d from group B — ascending to formation alt", mavlink_system.sysid);
+        } else {
+            _is_new_leader = true;
+        }
+    }
+
+    // Block stale SWARM: LEADER broadcasts for 5s after merge
+    _merge_block_ms = AP_HAL::millis();
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Swarm: merge — leader=%d (Offsets Reset)", global_leader);
+}
+
+// Returns true while this Group B follower is in the split grace period.
+// Used by mode_follow.cpp to command immediate 1m descent instead of plain hover.
+bool AP_Follow::is_in_split_b_grace() const
+{
+    if (!_split_active || _my_group_id != 2 || _role == DroneRole::LEADER) return false;
+    if (_failover_grace_ms == 0) return false;
+    return (AP_HAL::millis() - _failover_grace_ms) < _grace_duration_ms;
+}
+
+// Returns true if sysid belongs to the same group as this drone.
+// When no split is active, all drones are in the same group.
+bool AP_Follow::is_same_group(uint8_t sysid) const
+{
+    if (!_split_active) return true;
+    if (sysid < 1 || sysid > SWARM_MAX_DRONES) return false;
+    return _drone_group[sysid - 1] == _my_group_id;
 }
 
 //==============================================================================

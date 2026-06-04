@@ -26,7 +26,7 @@ public:
     //==========================================================================
 
     // Maximum number of drones in the swarm (sysids 1..SWARM_MAX_DRONES)
-    static constexpr uint8_t  SWARM_MAX_DRONES      = 5;
+    static constexpr uint8_t  SWARM_MAX_DRONES      = 6;
 
     // ArduCopter custom_mode values used in heartbeat-based state tracking
     static constexpr uint8_t  CUSTOM_MODE_STABILIZE  = 0;
@@ -43,10 +43,12 @@ public:
     static constexpr uint32_t ISOLATION_SPREAD_MS     = 5000;  // max spread for simultaneous dropout detection
     static constexpr uint32_t ISOLATION_STALE_MS      = 30000; // window within which a stale heartbeat counts for isolation
     static constexpr uint32_t AIRBORNE_ALT_MM         = 3000;  // minimum altitude (mm) for a drone to be counted as airborne
+    static constexpr uint32_t SPLIT_GRACE_B_MS        = 8000;  // group B hover before moving to new formation
+    static constexpr uint32_t SPLIT_GRACE_A_MS        = 20000; // group A hover (delayed 12s after group B)
 
     // Standby priority order (highest priority first, excluding leader).
     // Defined once here — referenced in AP_Follow.cpp and mode_follow.cpp.
-    static constexpr uint8_t  STANDBY_PRIORITY[SWARM_MAX_DRONES] = {1, 2, 3, 5, 4};
+    static constexpr uint8_t  STANDBY_PRIORITY[SWARM_MAX_DRONES] = {1, 2, 3, 5, 4,6};
 
     //==========================================================================
     // Public Enums
@@ -242,6 +244,37 @@ public:
     // Finds the next standby by fixed priority, excluding the just-failed leader
     uint8_t find_next_standby(uint8_t new_leader_sysid, uint8_t dead_leader_sysid) const;
 
+    // Split/Merge API
+    uint8_t get_my_group_id() const { return _my_group_id; }
+    bool    is_split_active() const { return _split_active; }
+    uint8_t get_group_leader(uint8_t group) const { return (group == 1 || group == 2) ? _group_leader[group-1] : 0; }
+    uint8_t get_group_standby(uint8_t group) const { return (group == 1 || group == 2) ? _group_standby[group-1] : 0; }
+    uint8_t get_drone_group(uint8_t sysid) const { return (sysid >= 1 && sysid <= SWARM_MAX_DRONES) ? _drone_group[sysid-1] : 0; }
+    void    handle_split_command(const char *text);
+    void    handle_merge_command(const char *text);
+    bool    is_same_group(uint8_t sysid) const;
+
+    // Separation maneuver API
+    uint8_t  get_split_sep_phase() const { return _split_sep_phase; }
+    void     set_split_sep_phase(uint8_t p) { _split_sep_phase = p; }
+    uint32_t get_split_sep_start_ms() const { return _split_sep_start_ms; }
+    bool     split_sep_origin_set() const { return _split_sep_origin_set; }
+
+    // Group B grace descent API — followers descend 1m immediately during split grace
+    bool  is_in_split_b_grace() const;
+    bool  get_split_b_hover_set() const { return _split_b_hover_set; }
+    float get_split_b_hover_ned_d() const { return _split_b_hover_ned_d; }
+    void  set_split_b_hover_ned_d(float d) { _split_b_hover_ned_d = d; _split_b_hover_set = true; }
+    void     set_split_sep_origin(float north_m, float east_m, float up_m) {
+        _split_sep_origin_north_m = north_m;
+        _split_sep_origin_east_m  = east_m;
+        _split_sep_origin_up_m    = up_m;
+        _split_sep_origin_set     = true;
+    }
+    float get_split_sep_origin_north_m() const { return _split_sep_origin_north_m; }
+    float get_split_sep_origin_east_m()  const { return _split_sep_origin_east_m;  }
+    float get_split_sep_origin_up_m()    const { return _split_sep_origin_up_m;    }
+
 private:
     //==========================================================================
     // Private Helper Functions and Singleton
@@ -355,6 +388,14 @@ private:
     uint8_t     _runtime_sysid;             // runtime leader override — never persisted to EEPROM
     uint32_t    _came_online_ms;            // when this drone first received a heartbeat after being offline; 0 = never offline
     uint32_t    _failover_grace_ms;         // set on FAILOVER broadcast; followers hover before moving to new slots
+    uint32_t    _grace_duration_ms;         // how long to hover after failover/split (default RECONNECT_BLOCK_MS)
+    uint32_t    _merge_block_ms;            // blocks stale SWARM: LEADER broadcasts for 5s after merge
+    uint32_t    _merge_regroup_ms;          // disables transit altitude for 30s after merge regroup
+
+    // Auto group assignment for drones that missed the split command
+    uint8_t     _group_seen_count[2];       // alive count reported by each group leader (index 0=A, 1=B)
+    uint8_t     _group_seen_leader[2];      // leader sysid seen for each group
+    uint32_t    _group_seen_ms[2];          // timestamp of last broadcast from each group
     // Per-drone heartbeat timestamps (index = sysid-1, sysids 1..SWARM_MAX_DRONES)
     uint32_t    _drone_heartbeat_ms[SWARM_MAX_DRONES];
     // Per-drone lat/lon for nearest-slot assignment
@@ -367,6 +408,28 @@ private:
     // custom_mode from each drone's last heartbeat
     uint8_t     _drone_custom_mode[SWARM_MAX_DRONES];
     uint32_t    _follow_entry_ms;           // when FOLLOW mode was last entered (transit altitude window)
+
+    //==========================================================================
+    // Split/Merge State
+    //==========================================================================
+    uint8_t     _my_group_id;                        // 0=no split, 1=Group A, 2=Group B
+    uint8_t     _drone_group[SWARM_MAX_DRONES];      // group id of each drone (index = sysid-1)
+    uint8_t     _group_leader[2];                    // sysid of leader for each group (index 0=A, 1=B)
+    uint8_t     _group_standby[2];                   // sysid of standby for each group (index 0=A, 1=B)
+    bool        _split_active;                       // true after SWARM: SPLIT command received
+
+    // Separation maneuver state (only used by new group B leader)
+    uint8_t     _split_sep_phase;                    // 0=none, 1=going south+down, 2=going up, done→GUIDED
+    uint32_t    _split_sep_start_ms;
+    float       _split_sep_origin_north_m;           // NEU position at split time (set from mode_follow)
+    float       _split_sep_origin_east_m;
+    float       _split_sep_origin_up_m;
+    bool        _split_sep_origin_set;               // true once mode_follow has set the origin
+
+    // Group B grace descent state (used by Group B followers, not the B leader)
+    float       _split_b_hover_ned_d;               // NED-D target for immediate 1m descent during grace
+    bool        _split_b_hover_set;                  // true once target captured on first run() call
+
     //==========================================================================
     // Utilities
     //==========================================================================
